@@ -12,6 +12,7 @@ import networkx as nx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from redis import Redis
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -19,7 +20,8 @@ from sqlalchemy.orm import Session
 from .auth import current_user, ensure_auth_configuration, hash_password, issue_token, verify_password
 from .config import (
     APP_NAME, ASYNC_PROCESSING_THRESHOLD_MB, AUTH_ENABLED, CELERY_ENABLED,
-    CORS_ORIGINS, DATA_DIR, DATABASE_AUTO_CREATE, DATABASE_URL, MAX_UPLOAD_MB,
+    CORS_ORIGINS, DATA_DIR, DATABASE_AUTO_CREATE, DATABASE_URL, MAX_UPLOAD_FILES,
+    MAX_UPLOAD_MB, REDIS_URL,
     RATE_LIMIT_PER_MINUTE, JWT_EXPIRE_MINUTES,
 )
 from .database import SessionLocal, get_db, initialize_database
@@ -104,13 +106,22 @@ async def rate_limit(request: Request, call_next):
     if request.url.path == "/api/health":
         return await call_next(request)
     client = request.client.host if request.client else "unknown"
-    bucket = "upload" if request.url.path == "/api/documents/upload" else re.sub(
-        r"/[0-9a-fA-F-]{20,}", "/{id}", request.url.path
-    )
+    if request.url.path == "/api/documents/upload":
+        bucket = "upload"
+    elif request.url.path == "/api/llm/validate":
+        bucket = "llm_validation"
+    else:
+        bucket = re.sub(r"/[0-9a-fA-F-]{20,}", "/{id}", request.url.path)
     now = time.monotonic()
     entries = request.app.state.rate_buckets.setdefault((client, bucket), [])
     entries[:] = [stamp for stamp in entries if now - stamp < 60]
-    limit = min(RATE_LIMIT_PER_MINUTE, 10) if bucket == "upload" else RATE_LIMIT_PER_MINUTE
+    limit = (
+        min(RATE_LIMIT_PER_MINUTE, 10)
+        if bucket == "upload"
+        else min(RATE_LIMIT_PER_MINUTE, 3)
+        if bucket == "llm_validation"
+        else RATE_LIMIT_PER_MINUTE
+    )
     if len(entries) >= limit:
         return JSONResponse(
             status_code=429,
@@ -188,29 +199,29 @@ def _document_graph(db: Session, user: User | None) -> nx.Graph:
 def health(db: Session = Depends(get_db)):
     try:
         db.execute(text("SELECT 1"))
-        database_status = "ok"
-    except Exception:
-        database_status = "unavailable"
-        logger.warning("Database health probe failed.")
-    return {
-        "status": "ok" if database_status == "ok" else "degraded",
-        "app": APP_NAME,
-        "database": database_status,
-        "auth_required": AUTH_ENABLED,
-        "documents": db.scalar(select(func.count()).select_from(Document)) if database_status == "ok" else None,
-        "chunks": db.scalar(select(func.count()).select_from(DocumentChunk)) if database_status == "ok" else None,
-        "graph_nodes": db.scalar(select(func.count()).select_from(GraphNode)) if database_status == "ok" else None,
-        "provider": provider.status(),
-    }
+        if CELERY_ENABLED:
+            redis_client = Redis.from_url(
+                REDIS_URL,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+            )
+            try:
+                redis_client.ping()
+            finally:
+                redis_client.close()
+    except Exception as exc:
+        logger.warning("Readiness probe failed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service dependencies unavailable.") from exc
+    return {"status": "ok"}
 
 
 @app.get("/api/llm/status")
-def llm_status():
+def llm_status(_user: User | None = Depends(current_user)):
     return provider.status()
 
 
 @app.post("/api/llm/validate")
-def validate_llm_credentials():
+def validate_llm_credentials(_user: User | None = Depends(current_user)):
     return provider.validate_credentials()
 
 
@@ -247,6 +258,16 @@ async def upload_documents(
     user: User | None = Depends(current_user),
     db: Session = Depends(get_db),
 ):
+    if len(files) > MAX_UPLOAD_FILES:
+        for uploaded in files:
+            await uploaded.close()
+        raise HTTPException(
+            status_code=413,
+            detail={
+                "code": "TOO_MANY_FILES",
+                "message": f"An upload request may contain at most {MAX_UPLOAD_FILES} files.",
+            },
+        )
     results = []
     for uploaded in files:
         filename = Path(uploaded.filename or "unnamed").name[:512]

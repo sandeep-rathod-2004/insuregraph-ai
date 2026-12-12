@@ -1,0 +1,34 @@
+# Secrets and environment files
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Local Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Development and local runtime data
+.git/
+.vscode/
+.idea/
+tests/
+data/
+uploads/
+chroma_data/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+dist/
+build/
+celerybeat-schedule

@@ -32,6 +32,7 @@ OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "30"))
 OPENAI_MAX_RETRIES = _positive_int("OPENAI_MAX_RETRIES", 2)
 RAG_MAX_CONTEXT_CHARS = int(os.getenv("RAG_MAX_CONTEXT_CHARS", "12000"))
 MAX_UPLOAD_MB = _positive_int("MAX_UPLOAD_MB", 25)
+MAX_UPLOAD_FILES = _positive_int("MAX_UPLOAD_FILES", 10)
 if not 0 < GEMINI_TIMEOUT_SECONDS <= 300:
     raise ValueError("GEMINI_TIMEOUT_SECONDS must be between 0 and 300.")
 if not 0 < OPENAI_TIMEOUT_SECONDS <= 300:
@@ -42,6 +43,8 @@ if not 500 <= RAG_MAX_CONTEXT_CHARS <= 100000:
     raise ValueError("RAG_MAX_CONTEXT_CHARS must be between 500 and 100000.")
 if MAX_UPLOAD_MB < 1:
     raise ValueError("MAX_UPLOAD_MB must be at least 1.")
+if not 1 <= MAX_UPLOAD_FILES <= 50:
+    raise ValueError("MAX_UPLOAD_FILES must be between 1 and 50.")
 if GEMINI_MAX_RETRIES > 5:
     raise ValueError("GEMINI_MAX_RETRIES must not exceed 5.")
 if OPENAI_MAX_RETRIES > 5:

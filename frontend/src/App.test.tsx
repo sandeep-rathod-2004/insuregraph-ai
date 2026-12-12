@@ -10,7 +10,7 @@ describe("InsureGraph workspace", () => {
   beforeEach(() => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/api/health")) return response({ status: "ok", documents: 3, chunks: 12, graph_nodes: 7 });
+      if (url.endsWith("/api/health")) return response({ status: "ok" });
       if (url.endsWith("/api/llm/status")) return response({
         provider: "gemini",
         configured: true,
@@ -21,12 +21,21 @@ describe("InsureGraph workspace", () => {
       if (url.endsWith("/api/documents/upload") && init?.method === "POST") {
         return response({ results: [{ filename: "blocked.zip", status: "FAILED", error_message: "Unsupported format." }] });
       }
-      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/documents")) return response([
+        { id: "doc-1", chunks: 4 },
+        { id: "doc-2", chunks: 4 },
+        { id: "doc-3", chunks: 4 }
+      ]);
       if (url.endsWith("/api/evaluation/metrics")) return response({});
       if (url.endsWith("/api/graph")) return response({
         nodes: [
           { id: "CLAIM:CLM-501", label: "CLM-501", type: "CLAIM" },
-          { id: "POLICY:POL-501", label: "POL-501", type: "POLICY" }
+          { id: "POLICY:POL-501", label: "POL-501", type: "POLICY" },
+          ...Array.from({ length: 5 }, (_, index) => ({
+            id: `ENTITY:${index}`,
+            label: `ENTITY-${index}`,
+            type: "ENTITY"
+          }))
         ],
         edges: [{
           source: "CLAIM:CLM-501",
@@ -99,7 +108,7 @@ describe("InsureGraph workspace", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders real backend metrics from health", async () => {
+  it("renders real backend metrics from authenticated workspace data", async () => {
     render(<App />);
     expect(await screen.findByText("12")).toBeTruthy();
     expect(screen.getByText("7")).toBeTruthy();

@@ -49,18 +49,24 @@ export default function App() {
   async function refresh() {
     try {
       const nextHealth = await api("/health");
-      setHealth(nextHealth);
       const [nextDocuments, nextGraph, nextMetrics] = await Promise.all([
         api("/documents"), api("/graph"), api("/evaluation/metrics")
       ]);
       setDocuments(nextDocuments);
       setGraph(nextGraph);
       setEvaluationMetrics(nextMetrics);
+      setHealth({
+        status: nextHealth.status,
+        documents: nextDocuments.length,
+        chunks: nextDocuments.reduce((total, document) => total + (Number(document.chunks) || 0), 0),
+        graph_nodes: nextGraph.nodes.length
+      });
       setNotice("");
     } catch (error) {
-      setNotice(health.status === "ok" || health.auth_required ||
-        error instanceof Error && /bearer|token|authentication/i.test(error.message)
+      setNotice(error instanceof Error && /bearer|token|authentication/i.test(error.message)
         ? "Sign in from Settings to access this workspace."
+        : error instanceof Error && /dependencies unavailable/i.test(error.message)
+          ? "Backend dependencies are not ready. Check the API, database, and queue health."
         : "Backend is not reachable. Start FastAPI on port 8000.");
     }
   }

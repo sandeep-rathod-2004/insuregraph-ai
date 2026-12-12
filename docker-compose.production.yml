@@ -1,0 +1,153 @@
+x-app-environment: &app-environment
+  DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL for the non-superuser app role}
+  DATABASE_AUTO_CREATE: "false"
+  REDIS_URL: ${REDIS_URL:?Set REDIS_URL in .env.production}
+  CELERY_ENABLED: "true"
+  AUTH_ENABLED: "true"
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env.production}
+  CORS_ORIGINS: ${CORS_ORIGINS:?Set the exact frontend origin in .env.production}
+  AI_PROVIDER: ${AI_PROVIDER:-gemini}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+  GEMINI_TIMEOUT_SECONDS: ${GEMINI_TIMEOUT_SECONDS:-30}
+  GEMINI_MAX_RETRIES: ${GEMINI_MAX_RETRIES:-2}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+  OPENAI_TIMEOUT_SECONDS: ${OPENAI_TIMEOUT_SECONDS:-30}
+  OPENAI_MAX_RETRIES: ${OPENAI_MAX_RETRIES:-2}
+  JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+  MAX_UPLOAD_FILES: ${MAX_UPLOAD_FILES:-10}
+  ASYNC_PROCESSING_THRESHOLD_MB: ${ASYNC_PROCESSING_THRESHOLD_MB:-5}
+  PROCESSING_LEASE_SECONDS: ${PROCESSING_LEASE_SECONDS:-60}
+  PROCESSING_RECOVERY_INTERVAL_SECONDS: ${PROCESSING_RECOVERY_INTERVAL_SECONDS:-5}
+  RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-120}
+  USE_SENTENCE_TRANSFORMERS: ${USE_SENTENCE_TRANSFORMERS:-false}
+  DATA_DIR: /data/uploads
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env.production}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env.production}
+      APP_DB_USER: ${APP_DB_USER:-insuregraph_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env.production}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./deploy/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks: [app]
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.production}
+    command:
+      - sh
+      - -ec
+      - |
+        exec redis-server --dir /data --appendonly yes --appendfsync everysec --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [app]
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.api
+    image: insuregraph-api:production
+    restart: unless-stopped
+    init: true
+    environment: *app-environment
+    volumes:
+      - uploads_data:/data/uploads
+    expose: ["8000"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    security_opt: ["no-new-privileges:true"]
+    networks: [app]
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    image: insuregraph-worker:production
+    restart: unless-stopped
+    init: true
+    environment: *app-environment
+    volumes:
+      - uploads_data:/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from app.celery_app import celery_app; import sys; sys.exit(0 if celery_app.control.ping(timeout=3) else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    security_opt: ["no-new-privileges:true"]
+    networks: [app]
+
+  proxy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?Set PUBLIC_DOMAIN in .env.production}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in .env.production}
+      UPLOAD_REQUEST_MAX_SIZE: ${UPLOAD_REQUEST_MAX_SIZE:-32MB}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    security_opt: ["no-new-privileges:true"]
+    networks: [app]
+
+volumes:
+  postgres_data:
+  redis_data:
+  uploads_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  app:
+    driver: bridge

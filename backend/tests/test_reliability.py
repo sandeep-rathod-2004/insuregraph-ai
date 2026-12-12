@@ -511,7 +511,16 @@ def test_redis_outage_returns_persisted_queue_error(api_client, monkeypatch):
         assert job.attempts == 0
 
 
-def test_database_outage_is_reported_as_degraded_health(api_client):
+def test_health_response_contains_no_workspace_or_provider_details(api_client):
+    client, *_ = api_client
+
+    response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_database_outage_is_reported_without_internal_details(api_client):
     client, _session_factory, _engine, main, _auth, _providers = api_client
 
     class UnavailableSession:
@@ -526,9 +535,36 @@ def test_database_outage_is_reported_as_degraded_health(api_client):
         response = client.get("/api/health")
     finally:
         main.app.dependency_overrides.pop(main.get_db, None)
-    assert response.status_code == 200
-    assert response.json()["status"] == "degraded"
-    assert response.json()["database"] == "unavailable"
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Service dependencies unavailable."}
+
+
+def test_provider_status_and_validation_require_authentication(api_client, monkeypatch):
+    client, _session_factory, _engine, _main, auth, _providers = api_client
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "JWT_SECRET", "test-only-jwt-secret-with-sufficient-length")
+
+    status = client.get("/api/llm/status")
+    validation = client.post("/api/llm/validate")
+
+    assert status.status_code == 401
+    assert validation.status_code == 401
+
+
+def test_upload_rejects_too_many_files(api_client, monkeypatch):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+    monkeypatch.setattr(main, "MAX_UPLOAD_FILES", 1)
+
+    response = client.post(
+        "/api/documents/upload",
+        files=[
+            ("files", ("one.txt", b"one", "text/plain")),
+            ("files", ("two.txt", b"two", "text/plain")),
+        ],
+    )
+
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "TOO_MANY_FILES"
 
 
 def test_api_rate_limit_returns_retryable_error(api_client, monkeypatch):

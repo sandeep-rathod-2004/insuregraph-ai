@@ -1,0 +1,25 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$PUBLIC_DOMAIN} {
+	encode zstd gzip
+
+	@health path /healthz
+	handle @health {
+		rewrite * /api/health
+		reverse_proxy api:8000
+	}
+
+	@upload path /api/documents/upload
+	handle @upload {
+		request_body {
+			max_size {$UPLOAD_REQUEST_MAX_SIZE}
+		}
+		reverse_proxy api:8000
+	}
+
+	handle {
+		reverse_proxy api:8000
+	}
+}
