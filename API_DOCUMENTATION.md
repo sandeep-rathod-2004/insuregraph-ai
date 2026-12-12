@@ -6,8 +6,14 @@ When `AUTH_ENABLED=true`, routes are bearer-token protected except health, provi
 
 ## Health and provider
 - `GET /api/health` — database, document/chunk/graph counts, and auth configuration status.
-- `GET /api/llm/status` — provider configured state; never includes key contents.
+- `GET /api/llm/status` — selected provider, model, configuration state, and token-use totals; never includes key contents.
 - `POST /api/llm/validate` — explicit network check for configured model access.
+
+Set `AI_PROVIDER=gemini` (default) or `AI_PROVIDER=openai` in the backend
+environment. Gemini reads `GEMINI_API_KEY` and `GEMINI_MODEL`; OpenAI reads
+`OPENAI_API_KEY` and `OPENAI_MODEL`. Provider errors use stable `code` values
+such as `invalid_credentials`, `model_unavailable`, `quota_exhausted`,
+`rate_limited`, `provider_timeout`, and `invalid_structured_output`.
 
 ## Authentication
 - `POST /api/auth/register` with `{"email":"user@example.com","password":"at-least-12-characters"}`

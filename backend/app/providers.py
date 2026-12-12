@@ -1,8 +1,12 @@
 import json
 import time
 from threading import Lock
-from typing import Any
+from typing import Any, Callable, Protocol
 
+import httpx2
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from openai import (
     APIConnectionError,
     APITimeoutError,
@@ -14,7 +18,35 @@ from openai import (
 )
 from pydantic import BaseModel, ValidationError
 
-from .config import OPENAI_API_KEY, OPENAI_MAX_RETRIES, OPENAI_MODEL, OPENAI_TIMEOUT_SECONDS
+from .config import (
+    AI_PROVIDER,
+    GEMINI_API_KEY,
+    GEMINI_MAX_RETRIES,
+    GEMINI_MODEL,
+    GEMINI_TIMEOUT_SECONDS,
+    OPENAI_API_KEY,
+    OPENAI_MAX_RETRIES,
+    OPENAI_MODEL,
+    OPENAI_TIMEOUT_SECONDS,
+)
+
+
+class AIProvider(Protocol):
+    name: str
+
+    @property
+    def configured(self) -> bool: ...
+
+    @property
+    def usage_totals(self) -> dict[str, int]: ...
+
+    def status(self) -> dict[str, Any]: ...
+
+    def validate_credentials(self) -> dict[str, Any]: ...
+
+    def answer(self, question: str, context: str) -> str: ...
+
+    def structured(self, prompt: str, schema: type[BaseModel]) -> BaseModel: ...
 
 
 class ProviderError(RuntimeError):
@@ -25,8 +57,11 @@ class ProviderError(RuntimeError):
 
 
 class ProviderNotConfigured(ProviderError):
-    def __init__(self):
-        super().__init__("provider_not_configured", "OpenAI is not configured. Set OPENAI_API_KEY on the backend.")
+    def __init__(self, provider_name: str, key_name: str):
+        super().__init__(
+            "provider_not_configured",
+            f"{provider_name} is not configured. Set {key_name} on the backend.",
+        )
 
 
 class StructuredOutputError(ProviderError):
@@ -35,6 +70,8 @@ class StructuredOutputError(ProviderError):
 
 
 class OpenAIProvider:
+    name = "openai"
+
     def __init__(self, client: Any = None):
         self._client = client
         self._usage_lock = Lock()
@@ -67,10 +104,28 @@ class OpenAIProvider:
 
     def status(self) -> dict[str, Any]:
         if not self.configured:
-            return {"provider": "openai", "configured": False, "model": OPENAI_MODEL, "status": "missing_api_key"}
+            return {
+                "provider": self.name,
+                "configured": False,
+                "model": OPENAI_MODEL,
+                "status": "missing_api_key",
+                "usage": self.usage_totals,
+            }
         if not OPENAI_API_KEY.startswith("sk-"):
-            return {"provider": "openai", "configured": False, "model": OPENAI_MODEL, "status": "invalid_key_format"}
-        return {"provider": "openai", "configured": True, "model": OPENAI_MODEL, "status": "configured"}
+            return {
+                "provider": self.name,
+                "configured": False,
+                "model": OPENAI_MODEL,
+                "status": "invalid_key_format",
+                "usage": self.usage_totals,
+            }
+        return {
+            "provider": self.name,
+            "configured": True,
+            "model": OPENAI_MODEL,
+            "status": "configured",
+            "usage": self.usage_totals,
+        }
 
     def validate_credentials(self) -> dict[str, Any]:
         try:
@@ -83,7 +138,7 @@ class OpenAIProvider:
 
     def _get_client(self):
         if not self.configured:
-            raise ProviderNotConfigured()
+            raise ProviderNotConfigured("OpenAI", "OPENAI_API_KEY")
         if not OPENAI_API_KEY.startswith("sk-"):
             raise ProviderError("invalid_key_format", "OPENAI_API_KEY has an invalid format.")
         if self._client is None:
@@ -174,4 +229,313 @@ class OpenAIProvider:
         raise StructuredOutputError("OpenAI did not return valid structured output.")
 
 
-provider = OpenAIProvider()
+class GeminiProvider:
+    name = "gemini"
+
+    def __init__(self, client: Any = None):
+        self._client = client
+        self._usage_lock = Lock()
+        self._usage_totals = {
+            "requests": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+
+    @property
+    def configured(self) -> bool:
+        return bool(GEMINI_API_KEY)
+
+    @property
+    def usage_totals(self) -> dict[str, int]:
+        with self._usage_lock:
+            return self._usage_totals.copy()
+
+    def _record_usage(self, response: Any) -> None:
+        usage = getattr(response, "usage_metadata", None)
+        with self._usage_lock:
+            self._usage_totals["requests"] += 1
+            if usage is None:
+                return
+            fields = (
+                ("prompt_token_count", "prompt_tokens"),
+                ("candidates_token_count", "completion_tokens"),
+                ("total_token_count", "total_tokens"),
+            )
+            for source, target in fields:
+                value = getattr(usage, source, 0)
+                if isinstance(value, int) and value >= 0:
+                    self._usage_totals[target] += value
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "provider": self.name,
+            "configured": self.configured,
+            "model": GEMINI_MODEL,
+            "status": "configured" if self.configured else "missing_api_key",
+            "usage": self.usage_totals,
+        }
+
+    def validate_credentials(self) -> dict[str, Any]:
+        try:
+            model = self._request(lambda client: client.models.get(model=GEMINI_MODEL))
+            supported_actions = getattr(model, "supported_actions", None)
+            if supported_actions and not any(
+                str(action).casefold() in {"generatecontent", "generate_content"}
+                for action in supported_actions
+            ):
+                raise ProviderError(
+                    "model_unsupported",
+                    f"Gemini model '{GEMINI_MODEL}' does not support content generation.",
+                )
+            return {"provider": self.name, "valid": True, "model": GEMINI_MODEL, "status": "valid"}
+        except ProviderNotConfigured:
+            return {"provider": self.name, "valid": False, "model": GEMINI_MODEL, "status": "missing_api_key"}
+        except ProviderError as exc:
+            return {"provider": self.name, "valid": False, "model": GEMINI_MODEL, "status": exc.code}
+
+    def _get_client(self):
+        if not self.configured:
+            raise ProviderNotConfigured("Gemini", "GEMINI_API_KEY")
+        if self._client is None:
+            self._client = genai.Client(
+                api_key=GEMINI_API_KEY,
+                http_options=genai_types.HttpOptions(
+                    timeout=int(GEMINI_TIMEOUT_SECONDS * 1000),
+                    retry_options=genai_types.HttpRetryOptions(attempts=1),
+                ),
+            )
+        return self._client
+
+    @staticmethod
+    def _is_quota_error(error: genai_errors.APIError) -> bool:
+        detail = " ".join(
+            str(value)
+            for value in (getattr(error, "message", ""), getattr(error, "response_json", ""))
+        ).casefold()
+        return any(term in detail for term in ("quota", "resource_exhausted", "billing"))
+
+    def _request(self, operation: Callable[[Any], Any]) -> Any:
+        client = self._get_client()
+        for attempt in range(GEMINI_MAX_RETRIES + 1):
+            try:
+                return operation(client)
+            except genai_errors.APIError as exc:
+                status_code = getattr(exc, "code", None)
+                detail = " ".join(
+                    str(value)
+                    for value in (getattr(exc, "message", ""), getattr(exc, "response_json", ""))
+                ).casefold()
+                if status_code == 401 or any(
+                    phrase in detail
+                    for phrase in ("api_key_invalid", "invalid api key", "api key not valid", "unauthenticated")
+                ):
+                    raise ProviderError(
+                        "invalid_credentials",
+                        "Gemini rejected the configured API key. Verify or rotate GEMINI_API_KEY.",
+                    ) from exc
+                if status_code == 403:
+                    raise ProviderError(
+                        "provider_permission_denied",
+                        "The configured Gemini account cannot access this model or API.",
+                    ) from exc
+                if "unsupported model" in detail or "model does not support" in detail:
+                    raise ProviderError(
+                        "model_unsupported",
+                        f"Gemini model '{GEMINI_MODEL}' does not support this operation.",
+                    ) from exc
+                if status_code == 400 and any(
+                    term in detail
+                    for term in (
+                        "response_schema",
+                        "additional_properties",
+                        "unknown name",
+                        "schema produces",
+                        "too many states",
+                    )
+                ):
+                    raise ProviderError(
+                        "invalid_structured_schema",
+                        "Gemini rejected the requested structured-output schema.",
+                    ) from exc
+                if status_code == 404 or "model not found" in detail or "model unavailable" in detail:
+                    raise ProviderError(
+                        "model_unavailable",
+                        f"Gemini model '{GEMINI_MODEL}' is unavailable to this API key.",
+                    ) from exc
+                if status_code == 429 and self._is_quota_error(exc):
+                    raise ProviderError(
+                        "quota_exhausted",
+                        "Gemini quota is exhausted. Check the project's billing and model quotas.",
+                    ) from exc
+                retryable_status = status_code == 429 or status_code in {408, 500, 502, 503, 504}
+                if retryable_status and attempt < GEMINI_MAX_RETRIES:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+                if status_code == 429:
+                    raise ProviderError(
+                        "rate_limited",
+                        "Gemini rate limit persisted after retries. Retry later.",
+                        True,
+                    ) from exc
+                if status_code in {408, 504}:
+                    raise ProviderError(
+                        "provider_timeout",
+                        "Gemini request timed out after retries.",
+                        True,
+                    ) from exc
+                if status_code in {500, 502, 503}:
+                    raise ProviderError(
+                        "provider_unavailable",
+                        "Gemini remained unavailable after retries.",
+                        True,
+                    ) from exc
+                raise ProviderError(
+                    "provider_request_failed",
+                    f"Gemini request failed with HTTP status {status_code}.",
+                ) from exc
+            except (TimeoutError, httpx2.TimeoutException) as exc:
+                if attempt < GEMINI_MAX_RETRIES:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+                raise ProviderError("provider_timeout", "Gemini request timed out after retries.", True) from exc
+            except httpx2.TransportError as exc:
+                if attempt < GEMINI_MAX_RETRIES:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+                raise ProviderError(
+                    "provider_unavailable",
+                    "Gemini could not be reached after retries.",
+                    True,
+                ) from exc
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError(
+                    "provider_request_failed",
+                    f"Gemini request failed ({type(exc).__name__}).",
+                ) from exc
+        raise ProviderError("provider_request_failed", "Gemini request did not complete.")
+
+    def answer(self, question: str, context: str) -> str:
+        if not context.strip():
+            return "I could not find supporting information in the indexed documents."
+        response = self._request(
+            lambda client: client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=f"Question: {question}\n\nEvidence:\n{context}\n\nGive a concise answer with citations.",
+                config=genai_types.GenerateContentConfig(
+                    temperature=0,
+                    system_instruction=(
+                        "Answer only from supplied evidence. Format every answer line as "
+                        "'[S#] <verbatim text copied exactly from that source>'. Put the citation "
+                        "at the start of each line, do not paraphrase, and add no other prose. "
+                        "Cite only source labels present in the evidence."
+                    ),
+                ),
+            )
+        )
+        self._record_usage(response)
+        content = getattr(response, "text", None)
+        if not content or not content.strip():
+            raise ProviderError("empty_provider_response", "Gemini returned an empty answer.")
+        return content.strip()
+
+    def structured(self, prompt: str, schema: type[BaseModel]) -> BaseModel:
+        try:
+            response_schema = self._gemini_response_schema(schema)
+        except (ValueError, ValidationError) as exc:
+            raise StructuredOutputError(
+                "The requested Pydantic schema cannot be represented by Gemini structured output."
+            ) from exc
+        retry_prompt = prompt
+        for attempt in range(2):
+            response = self._request(
+                lambda client: client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=retry_prompt,
+                    config=genai_types.GenerateContentConfig(
+                        temperature=0,
+                        response_mime_type="application/json",
+                        response_schema=response_schema,
+                        system_instruction=(
+                            "Return only a JSON object matching the supplied response schema. "
+                            "Do not include Markdown or additional text."
+                        ),
+                    ),
+                )
+            )
+            self._record_usage(response)
+            content = getattr(response, "text", None) or ""
+            if not content.strip():
+                raise ProviderError("empty_provider_response", "Gemini returned empty structured output.")
+            try:
+                return schema.model_validate(json.loads(content))
+            except (json.JSONDecodeError, ValidationError) as exc:
+                if attempt == 0:
+                    retry_prompt = (
+                        f"{prompt}\n\nThe previous response was invalid. Return a corrected JSON object "
+                        "that satisfies the response schema exactly. Do not add fields or omit required fields."
+                    )
+                    continue
+                raise StructuredOutputError(
+                    "Gemini response did not match the requested structured schema after one correction attempt."
+                ) from exc
+        raise StructuredOutputError("Gemini did not return valid structured output.")
+
+    @staticmethod
+    def _gemini_response_schema(schema: type[BaseModel]) -> genai_types.Schema:
+        definition = schema.model_json_schema()
+        definitions = definition.get("$defs", {})
+
+        def normalize(value: Any) -> Any:
+            if isinstance(value, dict):
+                reference = value.get("$ref")
+                if reference is not None:
+                    prefix = "#/$defs/"
+                    name = reference[len(prefix):] if reference.startswith(prefix) else ""
+                    if not name or name not in definitions:
+                        raise ValueError("Unsupported reference in Pydantic response schema.")
+                    expanded = normalize(definitions[name])
+                    expanded.update({
+                        key: normalize(item)
+                        for key, item in value.items()
+                        if key != "$ref"
+                    })
+                    return expanded
+                return {
+                    key: normalize(item)
+                    for key, item in value.items()
+                    if key not in {
+                        "$defs",
+                        "additionalProperties",
+                        "maxItems",
+                        "minItems",
+                        "maxLength",
+                        "minLength",
+                        "maximum",
+                        "minimum",
+                        "maxProperties",
+                        "minProperties",
+                        "pattern",
+                        "format",
+                        "title",
+                    }
+                }
+            if isinstance(value, list):
+                return [normalize(item) for item in value]
+            return value
+
+        return genai_types.Schema.model_validate(normalize(definition))
+
+
+def create_provider(provider_name: str | None = None) -> AIProvider:
+    selected = AI_PROVIDER if provider_name is None else provider_name.strip().lower()
+    if selected == "gemini":
+        return GeminiProvider()
+    if selected == "openai":
+        return OpenAIProvider()
+    raise ValueError(f"Unsupported AI provider '{selected}'. Choose 'gemini' or 'openai'.")
+
+
+provider = create_provider()

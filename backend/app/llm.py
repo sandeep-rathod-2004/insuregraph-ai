@@ -171,14 +171,14 @@ def generate_answer(
     response = provider.answer(question, context)
     if not _has_supported_citations(response, sources):
         return local_answer(question, list(sources.values())), "local_extractive_grounding_fallback"
-    return response, "openai_verbatim_evidence"
+    return response, f"{provider.name}_verbatim_evidence"
 
 
 def local_answer(_question: str, contexts: list[dict[str, Any]]) -> str:
     if not contexts:
         return "I could not find supporting information in the indexed documents."
     return (
-        "OpenAI answer generation is unavailable or not grounded; these are retrieved "
+        "Configured AI answer generation is unavailable or not grounded; these are retrieved "
         "evidence excerpts, not a generated answer:\n"
         + "\n".join(
             f'[S{index}] Evidence excerpt from {chunk.get("filename", "unknown")} '
@@ -362,7 +362,7 @@ def generate_structured_extract(
             "relationships": relationships,
             "inferred_relationships": [],
             "metadata": {
-                "extraction_mode": "openai_structured",
+                "extraction_mode": f"{provider.name}_structured",
                 "confidence_scores_emitted": False,
                 "input_truncated": len(text) > 24000,
                 "rejected_entities": rejected_entities,

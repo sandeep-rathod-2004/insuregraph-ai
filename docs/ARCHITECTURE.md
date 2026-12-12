@@ -7,7 +7,7 @@
 4. Retriever indexes chunks with ChromaDB or local TF-IDF; Sentence Transformers can supply dense embeddings.
 5. Extractor identifies structured entities and relationships; Pydantic response models define data contracts.
 6. NetworkX graph stores document/entity nodes and links; BFS/DFS explores neighborhood. Optional Neo4j persists mentions.
-7. RAG retrieves passages and answers with evidence; OpenAI is optional. Without credentials the system returns evidence excerpts and labels the mode.
+7. RAG retrieves passages and answers with evidence; Gemini is the default provider and OpenAI is optional. Without credentials the system returns evidence excerpts and labels the mode.
 8. Evaluator runs golden examples and calculates keyword precision/recall/F1. Judge score is advisory.
 
 ## DSA

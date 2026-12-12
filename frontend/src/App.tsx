@@ -40,6 +40,10 @@ export default function App() {
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const providerName = providerStatus?.provider === "openai" ? "OpenAI" : "Gemini";
+  const providerConfiguration = providerStatus?.provider === "openai"
+    ? "Set AI_PROVIDER=openai, OPENAI_API_KEY and OPENAI_MODEL in backend/.env."
+    : "Set AI_PROVIDER=gemini, GEMINI_API_KEY and GEMINI_MODEL in backend/.env.";
   const [datasetText, setDatasetText] = useState('{\n  "dataset_id": "insurance-demo",\n  "version": "1.0.0",\n  "schema_version": 1,\n  "chunks": [],\n  "examples": [\n    {\n      "question": "Which claim appears in the source?",\n      "expected_answer": "",\n      "expected_keywords": ["CLM-12345"],\n      "expected_entities": ["CLM-12345"],\n      "expected_extracted_entities": [{"name": "CLM-12345", "type": "CLAIM"}],\n      "expected_relationships": [],\n      "relevant_document_ids": [],\n      "relevant_chunk_ids": [],\n      "extraction_text": "Claim CLM-12345 is active.",\n      "evaluate_extraction": true,\n      "top_k": 5,\n      "min_score": 0.0\n    }\n  ]\n}');
 
   async function refresh() {
@@ -520,7 +524,7 @@ export default function App() {
               </div>
             </article>}
             <div className="settings-grid">
-              <article><strong>OpenAI · {providerStatus?.status || "checking"}</strong><p>Set OPENAI_API_KEY and OPENAI_MODEL in backend/.env. The API never returns key contents.</p><button className="secondary-button" onClick={() => api("/llm/validate", { method: "POST" }).then(setProviderStatus).catch((error) => setNotice(error.message))}>Validate credentials</button></article>
+              <article><strong>{providerName} · {providerStatus?.status || "checking"}</strong><p>{providerConfiguration} The API never returns key contents.</p><button className="secondary-button" onClick={() => api("/llm/validate", { method: "POST" }).then(setProviderStatus).catch((error) => setNotice(error.message))}>Validate credentials</button></article>
               <article><strong>Vector backend</strong><p>Set CHROMA_PERSIST_DIR for persistent vector storage. TF-IDF fallback remains available.</p></article>
               <article><strong>Neo4j</strong><p>Set NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD to persist the graph. NetworkX remains the local graph.</p></article>
             </div>

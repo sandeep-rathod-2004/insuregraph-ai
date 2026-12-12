@@ -16,7 +16,11 @@ provider authentication/rate-limit/timeout handling, extraction evidence and
 duplicate/hallucinated fact rejection, evaluation metrics, SQLite persistence,
 tenant isolation, uploads, processing-job outbox/recovery/idempotency, and
 document-to-chat/workflow integration. Routine backend database tests use
-SQLite.
+SQLite. Gemini provider tests mock the Google SDK and cover provider selection,
+Pydantic JSON output, auth/quota/rate-limit/timeout errors, retry limits, token
+usage, grounded RAG citations, and evidence-checked extraction. The test
+configuration prevents normal tests from calling either provider even when API
+keys exist in the developer environment.
 
 ## Live worker crash recovery
 
@@ -33,6 +37,22 @@ It submits a real Celery task, terminates the active worker, starts a
 replacement, and waits for database lease recovery. It does not manually
 restore Kombu messages. Do not run against production services.
 
+## Live Gemini integration
+
+Live Gemini requests are opt-in and are not part of the normal test suite. Set
+`GEMINI_API_KEY` securely in the backend process environment and explicitly
+enable:
+
+```powershell
+$env:INSUREGRAPH_RUN_LIVE_GEMINI_TESTS = "true"
+.\.venv\Scripts\python.exe -m pytest -q tests\test_gemini_live.py
+```
+
+The tests validate credentials, make real structured extraction and RAG
+requests, verify citation/evidence checks, and assert returned token usage.
+Without the opt-in flag, tests are skipped; mocked tests are not live
+verification. Do not commit credentials.
+
 ## Live OpenAI integration
 
 Set `OPENAI_API_KEY` securely in the backend process environment, then opt in:
@@ -44,10 +64,11 @@ $env:INSUREGRAPH_RUN_LIVE_LLM_TESTS = "true"
 
 The tests verify configured credentials, structured extraction, cited RAG,
 insufficient context, provider failure, advisory judging, and token usage.
-Without an already configured and valid key, these tests are skipped and live
-integration is **NOT VERIFIED**. Unit tests use fake clients and are not live
-provider verification. Never store credentials in source files or test
-fixtures.
+Set `AI_PROVIDER=openai` for the application provider and configure
+`OPENAI_API_KEY`. Without an already configured and valid key, these tests are
+skipped and live integration is **NOT VERIFIED**. Unit tests use fake clients
+and are not live provider verification. Never store credentials in source
+files or test fixtures.
 
 ## Frontend, TypeScript, and production bundle
 

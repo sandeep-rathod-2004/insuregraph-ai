@@ -26,8 +26,9 @@ Run the deterministic local evaluation from `backend`:
 ```
 
 Provider extraction, answer generation, and judging are disabled unless
-`--allow-provider` is explicitly supplied. Live calls require `OPENAI_API_KEY`
-to be configured securely in the backend environment.
+`--allow-provider` is explicitly supplied. Live calls use the selected
+`AI_PROVIDER` (`gemini` by default); configure the matching `GEMINI_API_KEY` or
+`OPENAI_API_KEY` securely in the backend environment.
 
 ## Exact matching and extraction
 

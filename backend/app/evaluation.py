@@ -346,7 +346,7 @@ def run_evaluation(
 
     processed_extractions = [
         status for status in extraction_statuses
-        if status.startswith("heuristic") or status == "openai_structured"
+        if status.startswith("heuristic") or status.endswith("_structured")
     ]
     extraction_status = (
         "not_requested" if not extraction_statuses

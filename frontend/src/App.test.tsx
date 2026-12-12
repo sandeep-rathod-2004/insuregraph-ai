@@ -11,6 +11,13 @@ describe("InsureGraph workspace", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/health")) return response({ status: "ok", documents: 3, chunks: 12, graph_nodes: 7 });
+      if (url.endsWith("/api/llm/status")) return response({
+        provider: "gemini",
+        configured: true,
+        model: "gemini-3.5-flash-lite",
+        status: "configured",
+        usage: { requests: 2, prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 }
+      });
       if (url.endsWith("/api/documents/upload") && init?.method === "POST") {
         return response({ results: [{ filename: "blocked.zip", status: "FAILED", error_message: "Unsupported format." }] });
       }
@@ -96,6 +103,13 @@ describe("InsureGraph workspace", () => {
     render(<App />);
     expect(await screen.findByText("12")).toBeTruthy();
     expect(screen.getByText("7")).toBeTruthy();
+  });
+
+  it("shows the selected Gemini provider settings", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+    expect(await screen.findByText("Gemini · configured")).toBeTruthy();
+    expect(screen.getByText(/AI_PROVIDER=gemini, GEMINI_API_KEY and GEMINI_MODEL/)).toBeTruthy();
   });
 
   it("shows a readable per-file error without displaying undefined", async () => {

@@ -12,7 +12,7 @@ Insurance policy and claims information is spread across long documents. InsureG
 - PostgreSQL or SQLite; optional Celery workers with Redis
 - React, TypeScript, Vite, Vitest
 - NetworkX for graph operations; optional Chroma and Sentence Transformers
-- Optional OpenAI API for structured extraction, cited answer generation, and advisory judging
+- Google GenAI SDK with Gemini as the default provider; optional OpenAI API for structured extraction, cited answers, and advisory judging
 
 ## Current capabilities
 
@@ -21,14 +21,14 @@ Insurance policy and claims information is spread across long documents. InsureG
 - Alembic schema migration support for PostgreSQL and SQLite.
 - Optional Celery/Redis processing for larger files, with PostgreSQL-backed job states, leases, stale-job recovery, outbox dispatch, and retryable source files.
 - TF-IDF retrieval with optional Chroma and Sentence Transformers. Retrieval results are scoped by document IDs and authenticated owner.
-- OpenAI chat and JSON-mode structured extraction with timeouts, bounded retries, key validation, evidence-checked facts, and verbatim source citation validation. Missing credentials use explicitly labeled local evidence excerpts.
+- Gemini by default and OpenAI by explicit selection for structured extraction, cited answer generation, and advisory judging. Both providers use bounded retries, Pydantic validation, token-use accounting, and evidence checks.
 - JWT bearer authentication, per-user document access, and an in-process request limiter.
 - NetworkX graph traversal (BFS, DFS, shortest paths), with evidence references and extracted/inferred relationship labels.
 - Versioned golden datasets; separate extraction and retrieval metrics, exact matching, optional embedding similarity, advisory LLM judging, and separately stored human ratings.
 
 ## Local setup
 
-Use Python 3.12 and Node.js 20+. For a simple local setup, use SQLite and leave authentication and Celery disabled:
+Use Python 3.12 and Node.js 20+. For a simple local setup, use SQLite and keep authentication enabled:
 
 ```powershell
 cd backend
@@ -41,6 +41,10 @@ Copy-Item .env.example .env
 In `backend/.env`, set:
 
 ```dotenv
+AI_PROVIDER=gemini
+GEMINI_MODEL=gemini-3.5-flash-lite
+GEMINI_TIMEOUT_SECONDS=30
+GEMINI_MAX_RETRIES=2
 DATABASE_URL=sqlite:///./insuregraph.db
 DATABASE_AUTO_CREATE=true
 AUTH_ENABLED=true
@@ -49,6 +53,8 @@ CELERY_ENABLED=false
 ```
 
 Generate a secret locally with `python -c "import secrets; print(secrets.token_urlsafe(48))"` and place it in `backend/.env`; do not commit it. The API refuses to start when authentication is enabled without a sufficiently long secret.
+
+Set `GEMINI_API_KEY` in `backend/.env` for Gemini. If using OpenAI, set `AI_PROVIDER=openai` and configure `OPENAI_API_KEY` and `OPENAI_MODEL`. Keep provider keys server-side and never commit them.
 
 Start the API:
 
@@ -89,11 +95,13 @@ Authentication is enabled by default. Provide a randomly generated `JWT_SECRET` 
 
 The Compose frontend and Neo4j ports remain bound to all host interfaces, and Neo4j uses a committed development credential. Keep this stack on a trusted local network; replace the demo credential and restrict those ports before any shared deployment.
 
-## OpenAI
+## AI providers
 
-Set `OPENAI_API_KEY` and `OPENAI_MODEL` on the backend only. `GET /api/llm/status` reports configuration state without returning the credential; `POST /api/llm/validate` makes an explicit model-access check. Chat returns local evidence excerpts with a clearly labeled mode when no key is configured. Invalid keys and provider outages return structured errors instead of a fabricated answer.
+Gemini is selected by default (`AI_PROVIDER=gemini`). Set `GEMINI_API_KEY` and optionally `GEMINI_MODEL`, `GEMINI_TIMEOUT_SECONDS`, and `GEMINI_MAX_RETRIES`. Google currently documents `gemini-3.5-flash-lite` as a stable model with structured-output support. The previously configured `gemini-2.5-flash` is deprecated and, as of December 1, 2026, requests are routed to `gemini-3.5-flash-lite`; update the model setting to avoid relying on that compatibility routing. See Google's [Gemini 3.5 Flash-Lite model details](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite), [structured output guide](https://ai.google.dev/gemini-api/docs/structured-output), and [deprecation schedule](https://ai.google.dev/gemini-api/docs/deprecations).
 
-For live integration tests, configure the key in the backend process environment and opt in with `INSUREGRAPH_RUN_LIVE_LLM_TESTS=true`; see [TESTING.md](./TESTING.md). Do not commit credentials. Live integration is NOT VERIFIED unless those tests have run successfully against a real configured provider.
+To use OpenAI, set `AI_PROVIDER=openai` and configure `OPENAI_API_KEY` and `OPENAI_MODEL`. `GET /api/llm/status` reports the selected provider and token usage without returning credentials; `POST /api/llm/validate` explicitly checks model access. Missing credentials use clearly labeled local evidence excerpts for chat; provider failures return structured errors. Extraction marks heuristic fallback and provider errors in metadata, while citation and evidence validation are unchanged.
+
+Live integration tests are opt-in and separate for Gemini and OpenAI; see [TESTING.md](./TESTING.md). Do not commit credentials. Live integration is NOT VERIFIED unless tests have run successfully against a real configured provider.
 
 ## Reproducible evaluation
 
@@ -103,7 +111,7 @@ The versioned synthetic fixture includes labeled insurance entities, relationshi
 .\.venv\Scripts\python.exe -m app.evaluation --dataset data\samples\golden_dataset.json
 ```
 
-By default this uses deterministic local extraction/answer fallback and does not call OpenAI. To explicitly permit configured provider calls, add `--allow-provider`. See [EVALUATION_METHODOLOGY.md](./EVALUATION_METHODOLOGY.md) for formulas and interpretation; heuristic overlap is not semantic correctness.
+By default this uses deterministic local extraction/answer fallback and does not call an AI provider. To explicitly permit configured provider calls, add `--allow-provider`. See [EVALUATION_METHODOLOGY.md](./EVALUATION_METHODOLOGY.md) for formulas and interpretation; heuristic overlap is not semantic correctness.
 
 ## Tests
 
@@ -115,7 +123,7 @@ npm test
 npm run build
 ```
 
-See [TESTING.md](./TESTING.md), [API_DOCUMENTATION.md](./API_DOCUMENTATION.md), and [ARCHITECTURE.md](./ARCHITECTURE.md).
+See [TESTING.md](./TESTING.md), [ENVIRONMENT_SETUP.md](./ENVIRONMENT_SETUP.md), [DEPLOYMENT.md](./DEPLOYMENT.md), [API_DOCUMENTATION.md](./API_DOCUMENTATION.md), and [ARCHITECTURE.md](./ARCHITECTURE.md).
 
 ## Demo walkthrough
 
@@ -135,13 +143,16 @@ production service.
 
 ## Verification status
 
-Latest local run: backend **46 passed, 7 skipped**; frontend **4 passed**;
+Latest local run: backend **64 passed, 9 skipped**; frontend **5 passed**;
 TypeScript/production build and Python compilation passed. Alembic
-`upgrade head`/`check` passed against a disposable SQLite database, including a
-legacy-row migration check. The seven skips were six opt-in live OpenAI tests
-and one live PostgreSQL/Redis worker-crash test. The live provider reports a
-missing API key, so OpenAI integration remains **NOT VERIFIED**. PostgreSQL
-migration behavior and live crash recovery were not rerun in this phase.
+`upgrade head`/`check` passed against a disposable SQLite database. The nine
+skips were six opt-in OpenAI tests, two opt-in Gemini tests, and one live
+PostgreSQL/Redis worker-crash test. A Gemini key is configured, but
+`INSUREGRAPH_RUN_LIVE_GEMINI_TESTS` is disabled; **no live Gemini request was
+performed**, and live Gemini integration remains **NOT VERIFIED**. The local
+`GEMINI_MODEL=gemini-2.5-flash` setting is deprecated; Google currently
+auto-routes it to `gemini-3.5-flash-lite`. PostgreSQL migration behavior and
+live crash recovery were not verified in this phase.
 
 ## Current limitations
 

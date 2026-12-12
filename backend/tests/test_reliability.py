@@ -753,6 +753,35 @@ def test_extraction_fallback_after_provider_error_is_marked_calculated(monkeypat
     assert result["metrics"]["metric_categories"]["extraction"]["status"] == "calculated"
 
 
+def test_evaluation_counts_gemini_structured_extraction(monkeypatch):
+    import app.evaluation as evaluation
+
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(evaluation, "generate_answer", lambda *_args, **_kwargs: ("answer", "fixture"))
+    monkeypatch.setattr(
+        evaluation,
+        "generate_structured_extract",
+        lambda *_args, **_kwargs: {
+            "entities": [],
+            "relationships": [],
+            "metadata": {"extraction_mode": "gemini_structured"},
+        },
+    )
+    monkeypatch.setattr(
+        evaluation,
+        "judge_answer",
+        lambda *_args, **_kwargs: {"method": "not_configured", "faithfulness_score": None, "relevance_score": None},
+    )
+
+    result = evaluation.run_evaluation([{
+        "question": "What is in this document?",
+        "extraction_text": "No recognized facts.",
+        "evaluate_extraction": True,
+    }])
+
+    assert result["metrics"]["metric_categories"]["extraction"]["status"] == "calculated"
+
+
 def test_duplicate_processing_job_submission_is_deduplicated(api_client, monkeypatch):
     _client, session_factory, _engine, _main, _auth, _providers = api_client
     from app import tasks

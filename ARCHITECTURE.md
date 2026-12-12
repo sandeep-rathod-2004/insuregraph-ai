@@ -25,7 +25,7 @@ FastAPI
   |                                  v
   |                     context budget + citation validator
   |                                  |
-  |                    OpenAI (optional) / evidence excerpts
+  |                    Gemini (default) / OpenAI (optional) / evidence excerpts
   |
   +-- evaluation: versioned labels + corpus
         |-- exact/extraction/retrieval metrics
@@ -61,7 +61,7 @@ FastAPI
 - `app/db_models.py` declares persistent ORM tables. `migrations/versions/` is the Alembic history.
 - `app/document_service.py` extracts/chunks/indexes documents and saves status/progress.
 - `app/tasks.py` implements optional Celery processing; the worker reads source data from the configured data directory, not task arguments.
-- `app/providers.py` wraps OpenAI retries, timeouts, credential errors, JSON-mode outputs, and keyless status.
+- `app/providers.py` implements the shared Gemini/OpenAI provider interface, bounded retries, timeouts, credential errors, structured JSON outputs, and keyless status.
 - `app/retrieval.py` searches only the chunk set selected by ownership and metadata filters.
 - `app/knowledge_graph.py` performs insurance-focused rule extraction and graph operations; asserted relationships are evidence-backed and co-occurrence is explicitly inferred.
 - `app/evaluation.py` calculates separate keyword, entity, relationship, retrieval, exact-match, optional embedding, judge, and heuristic metrics against a versioned golden dataset.
@@ -78,10 +78,10 @@ Auth is opt-in with `AUTH_ENABLED=true`, `JWT_SECRET`, PBKDF2 password hashes, J
 
 ## Quality and AI behavior
 
-OpenAI model responses must cite backend-issued `[S#]` labels and each answer line must be supported by verbatim evidence. Unsupported statements and unknown citations are rejected in favor of clearly marked evidence excerpts. Structured facts and explicit relationships carry source evidence; duplicate facts are removed. Missing API keys never produce a generated-looking answer.
+Gemini and OpenAI model responses must cite backend-issued `[S#]` labels and each answer line must be supported by verbatim evidence. Unsupported statements and unknown citations are rejected in favor of clearly marked evidence excerpts. Structured facts and explicit relationships carry source evidence; duplicate facts are removed. Missing API keys never produce a generated-looking answer.
 
 Keyword/entity/retrieval measurements require labels; lexical faithfulness/relevance fields are explicitly called heuristics. Embedding similarity is optional, LLM-judge ratings are advisory, and human ratings remain separate from automatic metrics.
 
 ## Known gaps
 
-Redis/Celery, PostgreSQL, OpenAI, Chroma, and Neo4j require operator-provided services/credentials. This repository does not run a real multi-agent LangGraph orchestration, provide object storage, or claim production readiness without deployment-level encryption, monitoring, rate limits, and retention controls.
+Redis/Celery, PostgreSQL, Gemini/OpenAI, Chroma, and Neo4j require operator-provided services/credentials. This repository does not run a real multi-agent LangGraph orchestration, provide object storage, or claim production readiness without deployment-level encryption, monitoring, rate limits, and retention controls.

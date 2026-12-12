@@ -1,9 +1,12 @@
 # Environment Setup
 
-Copy `backend/.env.example` to `backend/.env`; keep the latter out of version control. No secret is needed for local SQLite/demo mode.
+Copy `backend/.env.example` to `backend/.env`; keep the latter out of version control. Authentication is enabled by default, so provide a randomly generated `JWT_SECRET` of at least 32 characters. Provider API keys are optional for offline/local fallback behavior.
 
 | Variable | Purpose |
 |---|---|
+| `AI_PROVIDER` | Select `gemini` (default) or `openai`; other values fail at startup |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Gemini Developer API credential and model; default model is `gemini-3.5-flash-lite` |
+| `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES` | Gemini request timeout and bounded retry count |
 | `DATABASE_URL` | SQLAlchemy URL; PostgreSQL uses `postgresql+psycopg://...`, local default is SQLite |
 | `DATABASE_AUTO_CREATE` | Development-only SQLite schema creation; use Alembic for PostgreSQL |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | Backend provider secret and model |
@@ -18,5 +21,7 @@ Copy `backend/.env.example` to `backend/.env`; keep the latter out of version co
 | `USE_SENTENCE_TRANSFORMERS` | Optional dense local embedding backend |
 | `CHROMA_PERSIST_DIR` | Optional persistent Chroma directory |
 | `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` | Optional Neo4j integration settings |
+
+The configured Gemini model `gemini-2.5-flash` is deprecated and automatically routes to `gemini-3.5-flash-lite` as of December 1, 2026; prefer setting the replacement directly. Google documents the [model and structured-output capabilities](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) and the [deprecation schedule](https://ai.google.dev/gemini-api/docs/deprecations).
 
 Use long randomly generated JWT secrets and database passwords. Store production credentials in a secret manager, use TLS for external database/Redis connections, and never expose provider keys to the browser. The app does not encrypt source documents or extracted text at rest.

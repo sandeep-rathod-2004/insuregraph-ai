@@ -1,0 +1,407 @@
+from types import SimpleNamespace
+
+import pytest
+from google.genai.errors import APIError
+from pydantic import BaseModel
+
+from app.providers import (
+    GeminiProvider,
+    ProviderError,
+    StructuredOutputError,
+    create_provider,
+)
+
+
+class PolicyNumber(BaseModel):
+    policy_number: str
+
+
+def _fake_provider(monkeypatch, response_or_error):
+    import app.providers as provider_module
+
+    calls = []
+
+    class FakeModels:
+        def get(self, **kwargs):
+            calls.append({"operation": "get", **kwargs})
+            return SimpleNamespace(
+                name=f"models/{kwargs['model']}",
+                supported_actions=["generateContent"],
+            )
+
+        def generate_content(self, **kwargs):
+            calls.append(kwargs)
+            if callable(response_or_error):
+                return response_or_error(kwargs, len(calls))
+            if isinstance(response_or_error, list):
+                result = response_or_error[len(calls) - 1]
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return response_or_error
+
+    class FakeClient:
+        models = FakeModels()
+
+    monkeypatch.setattr(provider_module, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(provider_module, "GEMINI_MODEL", "gemini-test-model")
+    return GeminiProvider(client=FakeClient()), calls
+
+
+def _response(text, prompt_tokens=4, output_tokens=3):
+    return SimpleNamespace(
+        text=text,
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=prompt_tokens,
+            candidates_token_count=output_tokens,
+            total_token_count=prompt_tokens + output_tokens,
+        ),
+    )
+
+
+def test_provider_selection_and_unsupported_name(monkeypatch):
+    import app.providers as provider_module
+    from app.config import _ai_provider
+
+    assert create_provider("gemini").name == "gemini"
+    assert create_provider("OPENAI").name == "openai"
+    monkeypatch.setattr(provider_module, "AI_PROVIDER", "gemini")
+    assert create_provider().name == "gemini"
+    with pytest.raises(ValueError, match="AI_PROVIDER"):
+        _ai_provider("anthropic")
+    with pytest.raises(ValueError, match="Unsupported AI provider"):
+        create_provider("unsupported")
+
+
+def test_gemini_status_reports_missing_key_without_request(monkeypatch):
+    import app.providers as provider_module
+
+    monkeypatch.setattr(provider_module, "GEMINI_API_KEY", "")
+    result = GeminiProvider().status()
+    assert result["provider"] == "gemini"
+    assert result["configured"] is False
+    assert result["status"] == "missing_api_key"
+
+
+def test_gemini_client_uses_key_timeout_and_bounded_sdk_retries(monkeypatch):
+    import app.providers as provider_module
+
+    client_options = []
+    requests = []
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            requests.append(kwargs)
+            return _response("Generated.")
+
+    class FakeClient:
+        models = FakeModels()
+
+    def create_client(**kwargs):
+        client_options.append(kwargs)
+        return FakeClient()
+
+    monkeypatch.setattr(provider_module, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(provider_module, "GEMINI_TIMEOUT_SECONDS", 5.5)
+    monkeypatch.setattr(provider_module.genai, "Client", create_client)
+    provider = GeminiProvider()
+
+    assert provider.answer("Question?", "[S1] Evidence.") == "Generated."
+    assert client_options[0]["api_key"] == "test-gemini-key"
+    assert client_options[0]["http_options"].timeout == 5500
+    assert client_options[0]["http_options"].retry_options.attempts == 1
+    assert requests[0]["model"] == provider_module.GEMINI_MODEL
+
+
+def test_gemini_credential_validation_reports_valid_model(monkeypatch):
+    provider, calls = _fake_provider(monkeypatch, _response("OK"))
+
+    result = provider.validate_credentials()
+
+    assert result == {
+        "provider": "gemini",
+        "valid": True,
+        "model": "gemini-test-model",
+        "status": "valid",
+    }
+    assert calls[0]["operation"] == "get"
+    assert calls[0]["model"] == "gemini-test-model"
+    assert provider.usage_totals["requests"] == 0
+
+
+def test_gemini_credential_validation_classifies_authentication_error(monkeypatch):
+    provider, _ = _fake_provider(monkeypatch, _response("unused"))
+
+    def reject_credentials(**kwargs):
+        raise APIError(401, {"error": {"message": "API key not valid"}})
+
+    monkeypatch.setattr(provider._client.models, "get", reject_credentials)
+
+    result = provider.validate_credentials()
+
+    assert result["valid"] is False
+    assert result["status"] == "invalid_credentials"
+
+
+def test_gemini_credential_validation_classifies_unsupported_model(monkeypatch):
+    provider, _ = _fake_provider(monkeypatch, _response("unused"))
+    monkeypatch.setattr(
+        provider._client.models,
+        "get",
+        lambda **kwargs: SimpleNamespace(supported_actions=["embedContent"]),
+    )
+
+    result = provider.validate_credentials()
+
+    assert result["valid"] is False
+    assert result["status"] == "model_unsupported"
+
+
+def test_gemini_text_generation_uses_selected_model_and_tracks_usage(monkeypatch):
+    provider, calls = _fake_provider(monkeypatch, _response("Evidence-backed answer."))
+
+    result = provider.answer("What is covered?", "[S1] The policy covers fire damage.")
+
+    assert result == "Evidence-backed answer."
+    assert calls[0]["model"] == "gemini-test-model"
+    assert calls[0]["config"].system_instruction
+    assert provider.usage_totals == {
+        "requests": 1,
+        "prompt_tokens": 4,
+        "completion_tokens": 3,
+        "total_tokens": 7,
+    }
+
+
+def test_gemini_structured_generation_uses_pydantic_schema(monkeypatch):
+    provider, calls = _fake_provider(monkeypatch, _response('{"policy_number":"POL-82"}'))
+
+    result = provider.structured("Extract the policy number.", PolicyNumber)
+
+    assert result == PolicyNumber(policy_number="POL-82")
+    assert calls[0]["config"].response_mime_type == "application/json"
+    assert "policy_number" in calls[0]["config"].response_schema.properties
+
+
+def test_gemini_structured_schema_inlines_models_and_strips_unsupported_keywords(monkeypatch):
+    from app.models import ExtractedRecord
+
+    provider, calls = _fake_provider(
+        monkeypatch,
+        _response('{"summary_quote":"Claim CLM-501 is active.","entities":[],"relationships":[]}'),
+    )
+
+    result = provider.structured("Extract the claim.", ExtractedRecord)
+    schema = calls[0]["config"].response_schema.model_dump(by_alias=True, exclude_none=True)
+
+    def contains_key(value, key):
+        if isinstance(value, dict):
+            return key in value or any(contains_key(item, key) for item in value.values())
+        if isinstance(value, list):
+            return any(contains_key(item, key) for item in value)
+        return False
+
+    assert result.summary_quote == "Claim CLM-501 is active."
+    assert not contains_key(schema, "additionalProperties")
+    assert not contains_key(schema, "$ref")
+    assert not contains_key(schema, "maxItems")
+    assert not contains_key(schema, "maxLength")
+
+
+@pytest.mark.parametrize("outputs", [
+    ["not-json", "still-not-json"],
+    ['{"missing":"required field"}', '{"missing":"required field"}'],
+])
+def test_gemini_invalid_json_and_schema_output_get_one_correction(monkeypatch, outputs):
+    provider, calls = _fake_provider(
+        monkeypatch,
+        [_response(output) for output in outputs],
+    )
+
+    with pytest.raises(StructuredOutputError):
+        provider.structured("Extract the policy number.", PolicyNumber)
+
+    assert len(calls) == 2
+    assert "previous response was invalid" in calls[1]["contents"]
+
+
+def test_gemini_structured_output_recovers_after_one_correction(monkeypatch):
+    provider, calls = _fake_provider(
+        monkeypatch,
+        [_response("not-json"), _response('{"policy_number":"POL-82"}')],
+    )
+
+    assert provider.structured("Extract the policy number.", PolicyNumber) == PolicyNumber(
+        policy_number="POL-82"
+    )
+    assert len(calls) == 2
+
+
+def test_gemini_empty_response_is_an_error(monkeypatch):
+    provider = _fake_provider(monkeypatch, _response(""))[0]
+
+    with pytest.raises(ProviderError) as error:
+        provider.answer("Question?", "[S1] Evidence.")
+
+    assert error.value.code == "empty_provider_response"
+
+
+def test_gemini_invalid_structured_schema_error_is_distinguishable(monkeypatch):
+    provider = _fake_provider(
+        monkeypatch,
+        [APIError(400, {
+            "error": {
+                "message": "Unknown name additional_properties at generation_config.response_schema",
+            },
+        })],
+    )[0]
+
+    with pytest.raises(ProviderError) as error:
+        provider.structured("Extract the policy number.", PolicyNumber)
+
+    assert error.value.code == "invalid_structured_schema"
+
+
+def test_gemini_authentication_error_is_classified_without_key_leak(monkeypatch):
+    provider = _fake_provider(
+        monkeypatch,
+        [APIError(401, {"error": {"message": "API key not valid"}})],
+    )[0]
+
+    with pytest.raises(ProviderError) as error:
+        provider.answer("Question?", "[S1] Evidence.")
+
+    assert error.value.code == "invalid_credentials"
+    assert "test-gemini-key" not in str(error.value)
+
+
+def test_gemini_quota_exhaustion_is_not_retried(monkeypatch):
+    import app.providers as provider_module
+
+    provider, calls = _fake_provider(
+        monkeypatch,
+        [APIError(429, {"error": {"message": "Quota exceeded for this project"}})],
+    )
+    monkeypatch.setattr(provider_module, "GEMINI_MAX_RETRIES", 2)
+
+    with pytest.raises(ProviderError) as error:
+        provider.answer("Question?", "[S1] Evidence.")
+
+    assert error.value.code == "quota_exhausted"
+    assert len(calls) == 1
+
+
+def test_gemini_rate_limit_is_retried(monkeypatch):
+    import app.providers as provider_module
+
+    provider, calls = _fake_provider(
+        monkeypatch,
+        [
+            APIError(429, {"error": {"message": "Rate limit exceeded"}}),
+            _response("Recovered."),
+        ],
+    )
+    delays = []
+    monkeypatch.setattr(provider_module, "GEMINI_MAX_RETRIES", 1)
+    monkeypatch.setattr(provider_module.time, "sleep", delays.append)
+
+    assert provider.answer("Question?", "[S1] Evidence.") == "Recovered."
+    assert len(calls) == 2
+    assert delays == [1]
+
+
+def test_gemini_timeout_is_retried_and_then_reported(monkeypatch):
+    import app.providers as provider_module
+
+    provider, calls = _fake_provider(
+        monkeypatch,
+        [TimeoutError(), TimeoutError()],
+    )
+    delays = []
+    monkeypatch.setattr(provider_module, "GEMINI_MAX_RETRIES", 1)
+    monkeypatch.setattr(provider_module.time, "sleep", delays.append)
+
+    with pytest.raises(ProviderError) as error:
+        provider.answer("Question?", "[S1] Evidence.")
+
+    assert error.value.code == "provider_timeout"
+    assert len(calls) == 2
+    assert delays == [1]
+
+
+def test_gemini_unavailable_model_is_classified(monkeypatch):
+    provider = _fake_provider(
+        monkeypatch,
+        [APIError(404, {"error": {"message": "Model not found"}})],
+    )[0]
+
+    with pytest.raises(ProviderError) as error:
+        provider.answer("Question?", "[S1] Evidence.")
+
+    assert error.value.code == "model_unavailable"
+
+
+def test_gemini_rag_still_validates_citations(monkeypatch):
+    import app.llm as llm_module
+
+    provider, calls = _fake_provider(
+        monkeypatch,
+        _response("[S1] Claim CLM-501 is active."),
+    )
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    answer, mode = llm_module.generate_answer(
+        "Is the claim active?",
+        [{
+            "filename": "claims.txt",
+            "chunk_index": 0,
+            "text": "Claim CLM-501 is active.",
+            "score": 0.9,
+        }],
+    )
+
+    assert mode == "gemini_verbatim_evidence"
+    assert answer == "[S1] Claim CLM-501 is active."
+    assert "verbatim text copied exactly" in calls[0]["config"].system_instruction
+
+
+def test_gemini_extraction_keeps_evidence_and_rejects_hallucinations(monkeypatch):
+    import app.llm as llm_module
+    from app.models import ExtractedEntity, ExtractedRecord, ExtractedRelationship
+
+    source = "Claim CLM-501 is linked to Policy POL-501."
+    record = ExtractedRecord(
+        summary_quote=source,
+        entities=[
+            ExtractedEntity(name="CLM-501", type="CLAIM", evidence_quote="Claim CLM-501"),
+            ExtractedEntity(name="POL-501", type="POLICY", evidence_quote="Policy POL-501"),
+            ExtractedEntity(name="CLM-999", type="CLAIM", evidence_quote="Claim CLM-999"),
+        ],
+        relationships=[
+            ExtractedRelationship(
+                source="CLM-501",
+                relation="LINKED_TO",
+                target="POL-501",
+                evidence_quote=source,
+            ),
+        ],
+    )
+    provider = _fake_provider(monkeypatch, _response(record.model_dump_json()))[0]
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    result = llm_module.generate_structured_extract(
+        source,
+        "claim.txt",
+        document_id="doc-501",
+        source_chunks=[{
+            "id": "chunk-501",
+            "document_id": "doc-501",
+            "chunk_index": 0,
+            "text": source,
+        }],
+    )
+
+    assert result["metadata"]["extraction_mode"] == "gemini_structured"
+    assert [entity["name"] for entity in result["entities"]] == ["CLM-501", "POL-501"]
+    assert result["metadata"]["rejected_entities"] == 1
+    assert result["relationships"][0]["evidence"]["source_chunk_id"] == "chunk-501"
