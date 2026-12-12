@@ -1,0 +1,30 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+node_modules/
+dist/
+chroma_data/
+*.pyc
+backend/insuregraph.db
+backend/data/
+
+# Environment files
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Python test and cache files
+*.py[cod]
+.coverage
+htmlcov/
+
+# Runtime logs and local databases
+*.log
+*.sqlite
+*.sqlite3
+
+# Local environment and generated data
+backend/data/

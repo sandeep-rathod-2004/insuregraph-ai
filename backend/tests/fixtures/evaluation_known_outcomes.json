@@ -1,0 +1,9 @@
+[
+  {
+    "question": "Is claim CLM-812 mentioned?",
+    "expected_answer": "Claim CLM-812",
+    "expected_keywords": ["Claim CLM-812"],
+    "expected_entities": ["CLM-812"],
+    "relevant_document_ids": ["doc-812"]
+  }
+]

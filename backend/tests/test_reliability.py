@@ -1,0 +1,919 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import networkx as nx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event, func, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import sessionmaker
+
+from app.auth import hash_password, verify_password
+from app.db_models import Base, Document, DocumentChunk, GraphEdge, GraphNode, ProcessingJob, utc_now
+from app.evaluation import prf, run_evaluation
+from app.knowledge_graph import shortest_path, traverse
+from app.llm import generate_answer
+from app.providers import OpenAIProvider
+from app.retrieval import Retriever
+
+
+@pytest.fixture
+def api_client(tmp_path, monkeypatch):
+    from app import auth, database, main, providers
+    from app.state import state
+
+    engine = create_engine(
+        f"sqlite:///{(tmp_path / 'api.sqlite').as_posix()}",
+        connect_args={"check_same_thread": False, "timeout": 10},
+    )
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _record):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=10000")
+        cursor.close()
+
+    TestSession = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    monkeypatch.setattr(main, "initialize_database", lambda: Base.metadata.create_all(engine))
+    monkeypatch.setattr(main, "SessionLocal", TestSession)
+    monkeypatch.setattr(database, "SessionLocal", TestSession)
+    monkeypatch.setattr(main, "DATA_DIR", tmp_path / "source-files")
+    monkeypatch.setattr(main, "CELERY_ENABLED", False)
+    monkeypatch.setattr(main, "AUTH_ENABLED", False)
+    monkeypatch.setattr(auth, "AUTH_ENABLED", False)
+    monkeypatch.setattr(providers, "OPENAI_API_KEY", "")
+    main.app.state.rate_buckets = {}
+    state.documents.clear()
+    state.chunks.clear()
+    state.graph = nx.MultiGraph()
+
+    with TestClient(main.app) as client:
+        yield client, TestSession, engine, main, auth, providers
+    state.documents.clear()
+    state.chunks.clear()
+    state.graph = nx.MultiGraph()
+    engine.dispose()
+
+
+def test_missing_openai_key_is_explicit_and_never_fabricates():
+    answer, mode = generate_answer(
+        "What is in this file?",
+        [{"filename": "notes.txt", "chunk_index": 0, "text": "The office opens at 9."}],
+    )
+    assert mode == "local_extractive_provider_not_configured"
+    assert "not a generated answer" in answer
+
+
+def test_empty_retrieval_returns_insufficient_context():
+    answer, mode = generate_answer("Where is the office?", [])
+    assert mode == "insufficient_context"
+    assert "could not find supporting information" in answer
+
+
+def test_auth_enabled_requires_strong_jwt_secret(monkeypatch):
+    from app import auth
+
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "JWT_SECRET", "")
+    with pytest.raises(RuntimeError, match="JWT_SECRET"):
+        auth.ensure_auth_configuration()
+
+
+def test_openai_structured_response_is_schema_validated(monkeypatch):
+    import app.providers as provider_module
+    from pydantic import BaseModel
+
+    class Example(BaseModel):
+        name: str
+
+    class FakeClient:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**_kwargs):
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content='{"name":"verified"}'))],
+                        usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3, total_tokens=10),
+                    )
+
+    monkeypatch.setattr(provider_module, "OPENAI_API_KEY", "sk-test-only")
+    test_provider = OpenAIProvider(client=FakeClient())
+    result = test_provider.structured("extract", Example)
+    assert result.name == "verified"
+    assert test_provider.usage_totals == {
+        "requests": 1,
+        "prompt_tokens": 7,
+        "completion_tokens": 3,
+        "total_tokens": 10,
+    }
+
+
+def test_invalid_structured_output_gets_one_correction_attempt(monkeypatch):
+    import app.providers as provider_module
+    from pydantic import BaseModel
+    from app.providers import StructuredOutputError
+
+    class Example(BaseModel):
+        name: str
+
+    calls = []
+
+    class FakeClient:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**_kwargs):
+                    calls.append("request")
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content='{"missing":"name"}'))]
+                    )
+
+    monkeypatch.setattr(provider_module, "OPENAI_API_KEY", "sk-test-only")
+    test_provider = OpenAIProvider(client=FakeClient())
+    with pytest.raises(StructuredOutputError):
+        test_provider.structured("extract", Example)
+    assert len(calls) == 2
+    assert test_provider.usage_totals["requests"] == 2
+
+
+def test_structured_extraction_rejects_hallucinations_and_unsupported_relations(monkeypatch):
+    import app.llm as llm_module
+    from app.models import ExtractedEntity, ExtractedRecord, ExtractedRelationship
+
+    source = "Claim CLM-501 is linked to Policy POL-501."
+    record = ExtractedRecord(
+        summary_quote="Claim CLM-501",
+        entities=[
+            ExtractedEntity(name="CLM-501", type="CLAIM", evidence_quote="Claim CLM-501"),
+            ExtractedEntity(name="CLM-501", type="CLAIM", evidence_quote="Claim CLM-501"),
+            ExtractedEntity(name="CLM-999", type="CLAIM", evidence_quote="Claim CLM-999"),
+            ExtractedEntity(name="POL-501", type="POLICY", evidence_quote="Policy POL-501"),
+        ],
+        relationships=[
+            ExtractedRelationship(
+                source="CLM-501",
+                relation="LINKED_TO",
+                target="POL-501",
+                evidence_quote=source,
+            ),
+            ExtractedRelationship(
+                source="CLM-501",
+                relation="LINKED_TO",
+                target="POL-501",
+                evidence_quote=source,
+            ),
+            ExtractedRelationship(
+                source="CLM-501",
+                relation="GUARANTEES",
+                target="POL-501",
+                evidence_quote=source,
+            ),
+        ],
+    )
+    monkeypatch.setattr(llm_module.provider, "structured", lambda *_args, **_kwargs: record)
+    result = llm_module.generate_structured_extract(
+        source,
+        "claim.txt",
+        document_id="doc-501",
+        source_chunks=[{
+            "id": "chunk-501",
+            "document_id": "doc-501",
+            "chunk_index": 0,
+            "text": source,
+        }],
+    )
+
+    assert [(entity["type"], entity["name"]) for entity in result["entities"]] == [
+        ("CLAIM", "CLM-501"),
+        ("POLICY", "POL-501"),
+    ]
+    assert result["metadata"]["rejected_entities"] == 1
+    assert result["metadata"]["duplicate_entities"] == 1
+    assert len(result["relationships"]) == 1
+    assert result["relationships"][0]["relation"] == "LINKED_TO"
+    assert result["metadata"]["rejected_relationships"] == 1
+    assert result["metadata"]["duplicate_relationships"] == 1
+    assert result["relationships"][0]["evidence"]["source_document_id"] == "doc-501"
+    assert result["relationships"][0]["evidence"]["source_chunk_id"] == "chunk-501"
+
+
+def test_rag_answer_requires_known_source_citation(monkeypatch):
+    import app.llm as llm_module
+    import app.providers as provider_module
+
+    class FakeClient:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**_kwargs):
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="[S1] Claim CLM-501 is active."))])
+
+    monkeypatch.setattr(provider_module, "OPENAI_API_KEY", "sk-test-only")
+    monkeypatch.setattr(llm_module.provider, "_client", FakeClient())
+    answer, mode = generate_answer(
+        "Is the claim active?",
+        [{"filename": "claims.txt", "chunk_index": 0, "text": "Claim CLM-501 is active.", "score": 0.9}],
+    )
+    assert mode == "openai_verbatim_evidence"
+    assert answer.startswith("[S1] Claim CLM-501 is active.")
+
+    class UnsupportedCitationClient:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**_kwargs):
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Claim is approved [S99]"))])
+
+    monkeypatch.setattr(llm_module.provider, "_client", UnsupportedCitationClient())
+    answer, mode = generate_answer(
+        "Is the claim approved?",
+        [{"filename": "claims.txt", "chunk_index": 0, "text": "Claim CLM-501 is active.", "score": 0.9}],
+    )
+    assert mode == "local_extractive_grounding_fallback"
+    assert "retrieved evidence excerpts" in answer
+
+    class UnsupportedStatementClient:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**_kwargs):
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content="[S1] Claim CLM-501 is approved."))]
+                    )
+
+    monkeypatch.setattr(llm_module.provider, "_client", UnsupportedStatementClient())
+    answer, mode = generate_answer(
+        "Is the claim approved?",
+        [{"filename": "claims.txt", "chunk_index": 0, "text": "Claim CLM-501 is active.", "score": 0.9}],
+    )
+    assert mode == "local_extractive_grounding_fallback"
+    assert "retrieved evidence excerpts" in answer
+
+
+def test_invalid_openai_credentials_are_classified_without_key_leak(monkeypatch):
+    import app.providers as provider_module
+
+    class Rejected(Exception):
+        pass
+
+    class FakeClient:
+        class models:
+            @staticmethod
+            def retrieve(_model):
+                raise Rejected()
+
+    monkeypatch.setattr(provider_module, "OPENAI_API_KEY", "sk-test-only")
+    monkeypatch.setattr(provider_module, "AuthenticationError", Rejected)
+    result = OpenAIProvider(client=FakeClient()).validate_credentials()
+    assert result["status"] == "invalid_credentials"
+    assert "sk-test-only" not in json.dumps(result)
+
+
+def test_openai_rate_limit_retries_using_retry_after(monkeypatch):
+    import app.providers as provider_module
+
+    calls = []
+
+    class RateLimited(Exception):
+        response = SimpleNamespace(headers={"retry-after": "0"})
+
+    class FakeClient:
+        class models:
+            @staticmethod
+            def retrieve(_model):
+                calls.append("call")
+                if len(calls) == 1:
+                    raise RateLimited()
+                return {"id": "test-model"}
+
+    delays = []
+    monkeypatch.setattr(provider_module, "OPENAI_API_KEY", "sk-test-only")
+    monkeypatch.setattr(provider_module, "OPENAI_MAX_RETRIES", 1)
+    monkeypatch.setattr(provider_module, "RateLimitError", RateLimited)
+    monkeypatch.setattr(provider_module.time, "sleep", delays.append)
+    result = OpenAIProvider(client=FakeClient()).validate_credentials()
+    assert result["valid"] is True
+    assert len(calls) == 2
+    assert delays == [0]
+
+
+def test_openai_timeout_is_retried_and_reported_without_secret(monkeypatch):
+    import app.providers as provider_module
+
+    calls = []
+
+    class TimedOut(Exception):
+        pass
+
+    class FakeClient:
+        class models:
+            @staticmethod
+            def retrieve(_model):
+                calls.append("call")
+                raise TimedOut()
+
+    delays = []
+    monkeypatch.setattr(provider_module, "OPENAI_API_KEY", "sk-test-only")
+    monkeypatch.setattr(provider_module, "OPENAI_MAX_RETRIES", 1)
+    monkeypatch.setattr(provider_module, "APITimeoutError", TimedOut)
+    monkeypatch.setattr(provider_module.time, "sleep", delays.append)
+    result = OpenAIProvider(client=FakeClient()).validate_credentials()
+    assert result["status"] == "provider_unavailable"
+    assert len(calls) == 2
+    assert delays == [1]
+    assert "sk-test-only" not in json.dumps(result)
+
+
+def test_retriever_filters_document_ids_and_empty_vocabulary():
+    retriever = Retriever()
+    retriever.chroma = None
+    retriever.model = None
+    chunks = [
+        {"id": "a", "document_id": "doc-a", "filename": "a.txt", "chunk_index": 0, "text": "claim alpha value"},
+        {"id": "b", "document_id": "doc-b", "filename": "b.txt", "chunk_index": 0, "text": "policy beta value"},
+    ]
+    result = retriever.search("claim alpha", chunks=chunks, document_ids=["doc-a"])
+    assert [item["document_id"] for item in result] == ["doc-a"]
+    assert result[0]["score"] > 0
+    assert retriever.search("the and or", chunks=chunks) == []
+
+
+def test_graph_bfs_dfs_and_shortest_path():
+    graph = nx.MultiGraph()
+    graph.add_edge("a", "b", relation="MENTIONS")
+    graph.add_edge("b", "c", relation="CO_OCCURS", inferred=True)
+    graph.add_edge("a", "d", relation="MENTIONS")
+    graph.add_node("a", label="Alpha")
+    graph.add_node("b", label="Beta")
+    graph.add_node("c", label="Gamma")
+    graph.add_node("d", label="Delta")
+    assert len(traverse("Alpha", depth=1, algorithm="bfs", graph=graph)["nodes"]) == 3
+    assert len(traverse("Alpha", depth=1, algorithm="dfs", graph=graph)["nodes"]) == 3
+    path = shortest_path("Alpha", "Gamma", graph=graph)
+    assert [node["label"] for node in path["path"]] == ["Alpha", "Beta", "Gamma"]
+
+
+def test_password_hash_and_verification():
+    stored = hash_password("a-long-password-for-tests")
+    assert stored != "a-long-password-for-tests"
+    assert verify_password("a-long-password-for-tests", stored)
+    assert not verify_password("wrong-password", stored)
+
+
+def test_upload_persists_document_chunks_and_chat(api_client):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+    result = client.post(
+        "/api/documents/upload",
+        files=[("files", ("facts.txt", b"Claim CLM-501 is assigned to Northwind Ltd.", "text/plain"))],
+    )
+    assert result.status_code == 200
+    document = result.json()["results"][0]
+    assert document["status"] == "COMPLETED", document.get("error")
+    with session_factory() as db:
+        stored = db.get(Document, document["id"])
+        assert stored is not None
+        assert stored.status == "COMPLETED"
+        job = db.get(ProcessingJob, stored.task_id)
+        assert job is not None
+        assert job.status == "COMPLETED"
+        assert db.scalar(select(func.count()).select_from(DocumentChunk).where(DocumentChunk.document_id == stored.id)) > 0
+    chat = client.post("/api/chat", json={"question": "What claim is assigned?", "top_k": 5})
+    assert chat.status_code == 200
+    assert chat.json()["generation_mode"].startswith("local_extractive")
+    assert chat.json()["sources"][0]["filename"] == "facts.txt"
+    workflow = client.post("/api/workflow/run", json={"question": "What claim is assigned?", "top_k": 5})
+    assert workflow.status_code == 200
+    assert [step["status"] for step in workflow.json()["trace"]] == ["completed", "completed", "completed"]
+
+
+def test_multiple_uploads_are_isolated_and_delete_cascades(api_client):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+    response = client.post(
+        "/api/documents/upload",
+        files=[
+            ("files", ("good.txt", b"Invoice INV-912 is due Monday.", "text/plain")),
+            ("files", ("bad.zip", b"invalid archive", "application/zip")),
+        ],
+    )
+    results = response.json()["results"]
+    assert results[0]["status"] == "COMPLETED", results
+    assert results[1]["status"] == "FAILED"
+    assert results[1]["error"]["error_code"] == "UNSUPPORTED_FORMAT"
+    doc_id = results[0]["id"]
+    assert client.get("/api/graph").json()["nodes"]
+    with session_factory() as db:
+        source_path = db.get(Document, doc_id).source_path
+    assert source_path and Path(source_path).is_file()
+    assert client.delete(f"/api/documents/{doc_id}").status_code == 200
+    assert not Path(source_path).exists()
+    assert client.get("/api/graph").json()["nodes"] == []
+    with session_factory() as db:
+        assert db.get(Document, doc_id) is None
+        assert db.scalar(select(func.count()).select_from(DocumentChunk).where(DocumentChunk.document_id == doc_id)) == 0
+        assert db.get(GraphNode, f"document:{doc_id}") is None
+        assert db.scalar(select(func.count()).select_from(GraphEdge).where(GraphEdge.document_id == doc_id)) == 0
+
+
+def test_concurrent_uploads_are_persisted(api_client):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+
+    def upload(index):
+        return client.post(
+            "/api/documents/upload",
+            files=[("files", (f"parallel-{index}.txt", f"Claim CLM-{900 + index} is assigned to Northwind Ltd.".encode(), "text/plain"))],
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        results = list(executor.map(upload, range(3)))
+    assert all(result.status_code == 200 for result in results)
+    assert all(result.json()["results"][0]["status"] == "COMPLETED" for result in results)
+    with session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(Document)) == 3
+        assert db.scalar(select(func.count()).select_from(GraphEdge).where(GraphEdge.relation == "CO_OCCURS")) == 3
+        first_document = db.scalar(select(Document).order_by(Document.filename)).id
+        from app.graph_store import restore_graph
+        restore_graph(db)
+    from app.document_service import process_document
+    with session_factory() as db:
+        process_document(db, first_document, b"Claim CLM-900 is assigned to Northwind Ltd.")
+    with session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(GraphEdge).where(GraphEdge.relation == "CO_OCCURS")) == 3
+
+
+def test_authenticated_routes_enforce_tenant_ownership(api_client, monkeypatch):
+    client, _session_factory, _engine, main, auth, _providers = api_client
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "JWT_SECRET", "test-secret-with-more-than-thirty-two-characters")
+    register = client.post("/api/auth/register", json={"email": "owner@example.test", "password": "a-long-test-password-123"})
+    assert register.status_code == 201
+    token = register.json()["access_token"]
+    login = client.post("/api/auth/login", json={"email": "owner@example.test", "password": "a-long-test-password-123"})
+    assert login.status_code == 200
+    assert login.json()["access_token"]
+    assert client.get("/api/documents").status_code == 401
+    uploaded = client.post(
+        "/api/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files=[("files", ("owned.txt", b"Policy PL-123 is active.", "text/plain"))],
+    )
+    assert uploaded.status_code == 200
+    assert len(client.get("/api/documents", headers={"Authorization": f"Bearer {token}"}).json()) == 1
+    other = client.post("/api/auth/register", json={"email": "other@example.test", "password": "another-long-password-123"})
+    other_token = other.json()["access_token"]
+    assert client.get("/api/documents", headers={"Authorization": f"Bearer {other_token}"}).json() == []
+
+
+def test_redis_outage_returns_persisted_queue_error(api_client, monkeypatch):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    from app import tasks
+    from app.celery_app import celery_app
+
+    monkeypatch.setattr(main, "CELERY_ENABLED", True)
+    monkeypatch.setattr(main, "ASYNC_PROCESSING_THRESHOLD_MB", 0)
+
+    class BrokerConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def ensure_connection(self, max_retries):
+            assert max_retries == 0
+
+        def Producer(self):
+            return self
+
+    monkeypatch.setattr(celery_app, "connection_for_write", BrokerConnection)
+
+    def fail_publish(**kwargs):
+        assert kwargs["retry"] is False
+        assert kwargs["producer"] is not None
+        raise ConnectionError("broker unavailable")
+
+    monkeypatch.setattr(tasks.process_document_task, "apply_async", fail_publish)
+    result = client.post(
+        "/api/documents/upload",
+        files=[("files", ("large.txt", b"X" * 2048, "text/plain"))],
+    ).json()["results"][0]
+    assert result["status"] == "QUEUED"
+    with session_factory() as db:
+        stored = db.get(Document, result["id"])
+        assert stored.status == "QUEUED"
+        job = db.get(ProcessingJob, stored.task_id)
+        assert job.status == "QUEUED"
+        assert job.last_error["error_code"] == "QUEUE_PUBLISH_FAILED"
+        assert job.attempts == 0
+
+
+def test_database_outage_is_reported_as_degraded_health(api_client):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+
+    class UnavailableSession:
+        def execute(self, *_args, **_kwargs):
+            raise RuntimeError("database offline")
+
+    def unavailable_db():
+        yield UnavailableSession()
+
+    main.app.dependency_overrides[main.get_db] = unavailable_db
+    try:
+        response = client.get("/api/health")
+    finally:
+        main.app.dependency_overrides.pop(main.get_db, None)
+    assert response.status_code == 200
+    assert response.json()["status"] == "degraded"
+    assert response.json()["database"] == "unavailable"
+
+
+def test_api_rate_limit_returns_retryable_error(api_client, monkeypatch):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+    monkeypatch.setattr(main, "RATE_LIMIT_PER_MINUTE", 1)
+    assert client.get("/api/llm/status").status_code == 200
+    limited = client.get("/api/llm/status")
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "60"
+
+
+def test_golden_dataset_and_human_evaluation_are_persisted(api_client):
+    client, _session_factory, _engine, _main, _auth, _providers = api_client
+    assert client.post("/api/evaluation/run-golden").status_code == 422
+    saved = client.post("/api/evaluation/golden", json=[{
+        "question": "Which claim appears in the source?",
+        "expected_answer": "CLM-812",
+        "expected_keywords": ["CLM-812"],
+        "expected_entities": ["CLM-812"],
+        "expected_extracted_entities": [
+            {"name": "CLM-812", "type": "CLAIM"},
+            {"name": "POL-812", "type": "POLICY"},
+        ],
+        "expected_relationships": [
+            {"source": "CLM-812", "relation": "LINKED_TO", "target": "POL-812"},
+        ],
+        "relevant_document_ids": [],
+        "relevant_chunk_ids": ["claim-812-chunk-0"],
+        "extraction_text": "Claim CLM-812 is linked to Policy POL-812.",
+        "evaluate_extraction": True,
+        "dataset_version": "fixture-v1",
+    }])
+    assert saved.status_code == 201
+    saved_example = client.get("/api/evaluation/golden").json()[0]
+    assert saved_example["id"] == saved.json()["ids"][0]
+    assert saved_example["dataset_version"] == "fixture-v1"
+    assert saved_example["expected_relationships"][0]["relation"] == "LINKED_TO"
+    assert saved_example["relevant_chunk_ids"] == ["claim-812-chunk-0"]
+    run = client.post("/api/evaluation/run-golden")
+    assert run.status_code == 200
+    assert run.json()["metrics"]["methodology"]
+    assert run.json()["metrics"]["dataset_version"] == "saved-examples/fixture-v1"
+    assert run.json()["metrics"]["extraction_entity_f1"] == 1
+    assert run.json()["metrics"]["relationship_f1"] == 1
+    assert run.json()["metrics"]["retrieval_precision_at_k"] == 0
+    feedback = client.post("/api/evaluation/human", json={
+        "evaluation_run_id": run.json()["id"],
+        "relevance": 4,
+        "faithfulness": 3,
+        "comments": "Reviewed by a human evaluator.",
+    })
+    assert feedback.status_code == 201
+    assert client.get("/api/evaluation/human").json()[0]["faithfulness"] == 3
+
+
+def test_evaluation_api_accepts_versioned_chunks_and_extraction_labels(api_client):
+    client, _session_factory, _engine, _main, _auth, _providers = api_client
+    response = client.post("/api/evaluation/run", json={
+        "dataset_version": "api-fixture@1.0.0",
+        "chunks": [{
+            "id": "claim-813-chunk-0",
+            "document_id": "claim-813",
+            "filename": "claim-813.txt",
+            "chunk_index": 0,
+            "text": "Claim CLM-813 is linked to Policy POL-813.",
+        }],
+        "dataset": [{
+            "question": "Which claim is linked to the policy?",
+            "expected_keywords": ["CLM-813"],
+            "expected_entities": ["CLM-813"],
+            "expected_extracted_entities": [
+                {"name": "CLM-813", "type": "CLAIM"},
+                {"name": "POL-813", "type": "POLICY"},
+            ],
+            "expected_relationships": [
+                {"source": "CLM-813", "relation": "LINKED_TO", "target": "POL-813"},
+            ],
+            "relevant_document_ids": ["claim-813"],
+            "relevant_chunk_ids": ["claim-813-chunk-0"],
+            "extraction_text": "Claim CLM-813 is linked to Policy POL-813.",
+            "evaluate_extraction": True,
+            "top_k": 5,
+        }],
+    })
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["metrics"]["dataset_version"] == "api-fixture@1.0.0"
+    assert payload["metrics"]["extraction_entity_f1"] == 1
+    assert payload["metrics"]["relationship_f1"] == 1
+    assert payload["metrics"]["retrieval_precision_at_5"] == 0.2
+    assert payload["results"][0]["retrieved_sources"][0]["chunk_id"] == "claim-813-chunk-0"
+
+
+def test_evaluation_labels_unavailable_ground_truth_metrics_as_null():
+    result = run_evaluation([{"question": "Where is it?", "expected_answer": "", "expected_keywords": []}], chunks=[])
+    assert result["metrics"]["precision"] is None
+    assert result["metrics"]["retrieval_precision_at_5"] is None
+    assert "heuristic" in result["metrics"]["methodology"]
+    assert "not semantic correctness" in result["metrics"]["methodology"]
+
+
+def test_evaluation_known_outcomes_separate_matching_retrieval_and_semantics(monkeypatch):
+    import app.evaluation as evaluation
+
+    dataset = json.loads((Path(__file__).parent / "fixtures" / "evaluation_known_outcomes.json").read_text())
+    chunks = [{
+        "document_id": "doc-812",
+        "filename": "claims.txt",
+        "chunk_index": 0,
+        "text": "Claim CLM-812",
+    }]
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: chunks)
+    monkeypatch.setattr(evaluation, "generate_answer", lambda *_args, **_kwargs: ("Claim CLM-812", "fixture"))
+
+    result = evaluation.run_evaluation(dataset)
+    metrics = result["metrics"]
+    assert metrics["keyword_precision"] == 1
+    assert metrics["keyword_recall"] == 1
+    assert metrics["keyword_f1"] == 1
+    assert metrics["exact_match"] == 1
+    assert metrics["retrieval_precision_at_5"] == 0.2
+    assert metrics["retrieval_recall_at_k"] == 1
+    assert metrics["metric_categories"]["semantic_similarity"]["status"] == "not_configured"
+
+
+@pytest.mark.parametrize(
+    ("expected", "predicted", "scores"),
+    [
+        ([], [], (1.0, 1.0, 1.0)),
+        (["expected"], [], (0.0, 0.0, 0.0)),
+        ([], ["unexpected"], (0.0, 1.0, 0.0)),
+        (["a"], ["a", "b"], (0.5, 1.0, 2 / 3)),
+        (["a", "a"], ["a"], (1.0, 1.0, 1.0)),
+    ],
+)
+def test_prf_empty_and_duplicate_label_edge_cases(expected, predicted, scores):
+    actual = prf(expected, predicted)
+    assert actual == pytest.approx(scores)
+
+
+def test_retrieval_metrics_do_not_count_duplicate_chunk_ids_twice():
+    from app.evaluation import _ranked_relevance
+
+    precision, recall, reciprocal_rank, level = _ranked_relevance(
+        {"relevant_chunk_ids": ["chunk-a", "chunk-b"]},
+        [
+            {"id": "chunk-a"},
+            {"id": "chunk-a"},
+            {"id": "chunk-a"},
+            {"id": "chunk-b"},
+        ],
+        4,
+    )
+    assert precision == 0.5
+    assert recall == 1
+    assert reciprocal_rank == 1
+    assert level == "chunk"
+
+
+def test_exact_match_normalizes_punctuation_and_excludes_empty_labels(monkeypatch):
+    import app.evaluation as evaluation
+
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
+    answers = iter([("policy, CLM-1!", "fixture"), ("", "fixture")])
+    monkeypatch.setattr(evaluation, "generate_answer", lambda *_args, **_kwargs: next(answers))
+    result = evaluation.run_evaluation([
+        {"question": "What is the policy?", "expected_answer": "Policy CLM-1"},
+        {"question": "What is missing?", "expected_answer": ""},
+    ])
+    assert result["results"][0]["exact_match"] == 1
+    assert result["results"][1]["exact_match"] is None
+    assert result["metrics"]["exact_match"] == 1
+
+
+def test_semantic_similarity_reports_missing_generated_answer(monkeypatch):
+    import app.evaluation as evaluation
+
+    class EmbeddingModel:
+        def encode(self, _texts):
+            return [[1.0, 0.0], [1.0, 0.0]]
+
+    monkeypatch.setattr(evaluation.retriever, "model", EmbeddingModel())
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(evaluation, "generate_answer", lambda *_args, **_kwargs: ("", "fixture"))
+    monkeypatch.setattr(
+        evaluation,
+        "judge_answer",
+        lambda *_args, **_kwargs: {"method": "not_configured", "faithfulness_score": None, "relevance_score": None},
+    )
+    result = evaluation.run_evaluation(
+        [{"question": "What is the policy?", "expected_answer": "Policy CLM-1"}]
+    )
+    assert result["metrics"]["semantic_similarity"] is None
+    assert result["metrics"]["metric_categories"]["semantic_similarity"]["status"] == "no_generated_answers"
+
+
+def test_extraction_fallback_after_provider_error_is_marked_calculated(monkeypatch):
+    import app.evaluation as evaluation
+
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(evaluation, "generate_answer", lambda *_args, **_kwargs: ("answer", "fixture"))
+    monkeypatch.setattr(
+        evaluation,
+        "generate_structured_extract",
+        lambda *_args, **_kwargs: {
+            "entities": [],
+            "relationships": [],
+            "metadata": {"extraction_mode": "heuristic_provider_error"},
+        },
+    )
+    monkeypatch.setattr(
+        evaluation,
+        "judge_answer",
+        lambda *_args, **_kwargs: {"method": "not_configured", "faithfulness_score": None, "relevance_score": None},
+    )
+    result = evaluation.run_evaluation([{
+        "question": "What is in this document?",
+        "extraction_text": "No recognized facts.",
+        "evaluate_extraction": True,
+    }])
+    assert result["metrics"]["extraction_entity_f1"] == 1
+    assert result["metrics"]["metric_categories"]["extraction"]["status"] == "calculated"
+
+
+def test_duplicate_processing_job_submission_is_deduplicated(api_client, monkeypatch):
+    _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import tasks
+    from app.celery_app import celery_app
+    from app.processing_jobs import create_processing_job, dispatch_job
+
+    class BrokerConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def ensure_connection(self, max_retries):
+            assert max_retries == 0
+
+        def Producer(self):
+            return self
+
+    published = []
+    monkeypatch.setattr(celery_app, "connection_for_write", BrokerConnection)
+    monkeypatch.setattr(tasks.process_document_task, "apply_async", lambda **kwargs: published.append(kwargs))
+    with session_factory() as db:
+        document = Document(id="outbox-document", filename="outbox.txt", status="PENDING")
+        db.add(document)
+        job = create_processing_job(db, document)
+        db.commit()
+        job_id = job.id
+
+    assert dispatch_job(job_id) is True
+    assert dispatch_job(job_id) is False
+    assert len(published) == 1
+    assert published[0]["args"] == [job_id]
+    assert published[0]["task_id"] == job_id
+    with session_factory() as db:
+        job = db.get(ProcessingJob, job_id)
+        assert job.status == "QUEUED"
+        assert job.attempts == 0
+        assert job.dispatched_at is not None
+
+
+def test_stale_job_is_requeued_and_effects_remain_idempotent(api_client, tmp_path, monkeypatch):
+    _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import tasks
+    from app.celery_app import celery_app
+    from app.processing_jobs import create_processing_job, execute_processing_job, recover_processing_jobs
+
+    class BrokerConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def ensure_connection(self, max_retries):
+            assert max_retries == 0
+
+        def Producer(self):
+            return self
+
+    source = tmp_path / "recover.txt"
+    source.write_text("Claim CLM-881 is assigned to Northwind Ltd.", encoding="utf-8")
+    monkeypatch.setattr(celery_app, "connection_for_write", BrokerConnection)
+    monkeypatch.setattr(tasks.process_document_task, "apply_async", lambda **_kwargs: None)
+    with session_factory() as db:
+        document = Document(
+            id="recover-document",
+            filename=source.name,
+            source_path=str(source),
+            status="PROCESSING",
+        )
+        db.add(document)
+        job = create_processing_job(db, document)
+        job.status = "PROCESSING"
+        job.attempts = 1
+        job.lease_owner = "terminated-worker"
+        job.lease_expires_at = utc_now() - timedelta(minutes=2)
+        document.status = "PROCESSING"
+        db.commit()
+        job_id = job.id
+
+    recovery = recover_processing_jobs()
+    assert recovery["recovered"] == 1
+    assert execute_processing_job(job_id)["status"] == "COMPLETED"
+    assert execute_processing_job(job_id)["status"] == "COMPLETED"
+    with session_factory() as db:
+        document = db.get(Document, "recover-document")
+        job = db.get(ProcessingJob, job_id)
+        assert document.status == "COMPLETED"
+        assert job.status == "COMPLETED"
+        assert job.attempts == 2
+        chunk_count = db.scalar(
+            select(func.count()).select_from(DocumentChunk).where(DocumentChunk.document_id == document.id)
+        )
+        edge_count = db.scalar(
+            select(func.count()).select_from(GraphEdge).where(GraphEdge.document_id == document.id)
+        )
+        assert chunk_count == document.chunk_count
+        assert edge_count == 3
+
+
+def test_concurrent_workers_cannot_claim_one_job_twice(api_client, tmp_path):
+    _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app.processing_jobs import create_processing_job, execute_processing_job
+
+    source = tmp_path / "concurrent-job.txt"
+    source.write_text("Claim CLM-990 is assigned to Northwind Ltd.", encoding="utf-8")
+    with session_factory() as db:
+        document = Document(
+            id="concurrent-job-document",
+            filename=source.name,
+            source_path=str(source),
+            status="PENDING",
+        )
+        db.add(document)
+        job = create_processing_job(db, document)
+        db.commit()
+        job_id = job.id
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(execute_processing_job, [job_id, job_id]))
+    assert all(result["status"] in {"PROCESSING", "COMPLETED"} for result in results)
+    with session_factory() as db:
+        job = db.get(ProcessingJob, job_id)
+        assert job.status == "COMPLETED"
+        assert job.attempts == 1
+
+
+def test_transient_job_failures_preserve_error_and_stop_at_retry_limit(api_client, tmp_path, monkeypatch):
+    _client, session_factory, _engine, _main, _auth, _providers = api_client
+    import app.processing_jobs as processing_jobs
+
+    source = tmp_path / "retry-job.txt"
+    source.write_text("Claim CLM-401 is active.", encoding="utf-8")
+    with session_factory() as db:
+        document = Document(
+            id="retry-job-document",
+            filename=source.name,
+            source_path=str(source),
+            status="PENDING",
+        )
+        db.add(document)
+        job = processing_jobs.create_processing_job(db, document)
+        db.commit()
+        job_id = job.id
+
+    def database_failure(*_args, **_kwargs):
+        raise OperationalError("process document", {}, RuntimeError("database unavailable"))
+
+    monkeypatch.setattr(processing_jobs, "process_document", database_failure)
+    for expected_attempt in range(1, 4):
+        result = processing_jobs.execute_processing_job(job_id)
+        with session_factory() as db:
+            job = db.get(ProcessingJob, job_id)
+            assert job.attempts == expected_attempt
+            assert job.last_error["error_type"] == "OperationalError"
+            assert result["status"] == ("QUEUED" if expected_attempt < 3 else "FAILED")
+            if expected_attempt < 3:
+                job.next_attempt_at = utc_now() - timedelta(seconds=1)
+                db.commit()
+    with session_factory() as db:
+        job = db.get(ProcessingJob, job_id)
+        assert job.status == "FAILED"
+        assert job.attempts == job.max_attempts == 3

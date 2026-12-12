@@ -1,0 +1,90 @@
+# API Documentation
+
+Base URL: `http://localhost:8000`. Interactive OpenAPI docs: `/docs`.
+
+When `AUTH_ENABLED=true`, routes are bearer-token protected except health, provider status/validation, and auth registration/login. Each protected query is scoped to the authenticated user.
+
+## Health and provider
+- `GET /api/health` — database, document/chunk/graph counts, and auth configuration status.
+- `GET /api/llm/status` — provider configured state; never includes key contents.
+- `POST /api/llm/validate` — explicit network check for configured model access.
+
+## Authentication
+- `POST /api/auth/register` with `{"email":"user@example.com","password":"at-least-12-characters"}`
+- `POST /api/auth/login` with the same fields.
+
+Use `Authorization: Bearer <access_token>` on protected requests.
+
+## Documents
+- `POST /api/documents/upload` — multipart `files` (repeat per file), optional `password` for encrypted PDFs.
+- `GET /api/documents`
+- `GET /api/documents/{id}`
+- `GET /api/documents/{id}/preview`
+- `POST /api/documents/{id}/extract` — structured LLM extraction if configured, otherwise explicit heuristic output.
+- `POST /api/documents/{id}/retry` — retry a retained failed source; optional PDF `password`.
+- `DELETE /api/documents/{id}` — deletes relational chunks, graph references, source file, and vectors when available.
+
+Upload results are independent per file. A failure includes `error.error_code`, `error.error_type`, `error.error_message`, and `error.suggested_action`. Large files can return `QUEUED`; check document status/progress.
+
+## Chat and retrieval
+
+`POST /api/chat`
+
+```json
+{"question":"What is the stated deadline?","top_k":5,"document_ids":["optional-id"],"min_score":0.0}
+```
+
+Response includes `answer`, `generation_mode`, and ranked `sources` with source ID (`S1`), filename, chunk index, snippet, and score. `GET /api/chat/history` returns persisted history. Insufficient retrieval returns an explicit message, not an uncited answer.
+
+## Knowledge graph
+- `GET /api/graph`
+- `POST /api/graph/query` with `{"entity":"Acme","depth":3,"algorithm":"bfs"}` for BFS/DFS.
+- Include `"target":"Other entity"` to return a shortest path.
+
+Co-occurrence edges are labeled `inferred`; explicit fact relationships carry
+`provenance`, `document_id`, a quoted `evidence_text`, and source character
+offsets. Graph queries are useful for tracing source support, not for treating
+co-occurrence as an asserted fact.
+
+## Evaluation
+- `POST /api/evaluation/run` with `{"dataset_version":"insurance-core@1.0.0","dataset":[...],"chunks":[...]}`
+- `POST /api/evaluation/run-golden` to evaluate saved examples.
+- `GET /api/evaluation/golden`, `POST /api/evaluation/golden`, `DELETE /api/evaluation/golden/{id}`
+- `GET /api/evaluation/metrics`, `GET /api/evaluation/history`
+- `POST /api/evaluation/human` and `GET /api/evaluation/human`
+- `POST /api/evaluation/judge` returns an advisory judge result or an explicit unavailable status.
+
+Run requests can include `dataset_version` and bounded `chunks` for a standalone
+fixture corpus. Saved examples persist extraction/relation labels, chunk/document
+relevance IDs, `top_k`, and their dataset version; one saved run must use a
+single version.
+
+Example evaluation item:
+
+```json
+{
+  "question":"What is the stated deadline?",
+  "expected_answer":"September 1",
+  "expected_keywords":["September", "1"],
+  "expected_entities":["September 1"],
+  "expected_extracted_entities":[{"name":"CLM-12345","type":"CLAIM"}],
+  "expected_relationships":[{"source":"CLM-12345","relation":"LINKED_TO","target":"POL-12345"}],
+  "relevant_document_ids":["document-uuid"],
+  "relevant_chunk_ids":["chunk-uuid"],
+  "top_k":5
+}
+```
+
+The response separates exact keyword/entity matching, extraction entity and
+relationship metrics, retrieval Precision@K/Recall@K/MRR, exact match, optional
+embedding cosine similarity, advisory LLM-judge scores, and heuristic token
+overlap. Retrieval labels may be chunk IDs or document IDs. An unavailable or
+unlabeled metric is null/status-marked; token overlap is not semantic
+correctness. See [EVALUATION_METHODOLOGY.md](./EVALUATION_METHODOLOGY.md) for
+definitions and the versioned sample dataset.
+
+## Workflow
+- `POST /api/workflow/run` with `{"question":"Summarize the findings","top_k":5}`
+- `GET /api/workflow/history`
+
+Workflow result/traces are persisted. Current stages are retrieval, answer generation, and advisory judging; this is not represented as a LangGraph multi-agent system.
