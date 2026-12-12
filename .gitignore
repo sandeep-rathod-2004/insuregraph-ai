@@ -28,3 +28,6 @@ htmlcov/
 
 # Local environment and generated data
 backend/data/
+
+# Local PostgreSQL TLS certificates
+backend/certs/

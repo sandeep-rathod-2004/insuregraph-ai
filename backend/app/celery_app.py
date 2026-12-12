@@ -1,4 +1,5 @@
 import logging
+import ssl
 from threading import Event, Thread
 
 from celery import Celery
@@ -14,30 +15,41 @@ logger = logging.getLogger("insuregraph.celery")
 _recovery_stop = Event()
 _recovery_thread: Thread | None = None
 
+def _redis_tls_options(redis_url: str) -> dict | None:
+    if redis_url.startswith("rediss://"):
+        return {"ssl_cert_reqs": ssl.CERT_REQUIRED}
+    return None
+
+
+_redis_tls = _redis_tls_options(REDIS_URL)
 celery_app = Celery(
     "insuregraph",
     broker=REDIS_URL,
     backend=REDIS_URL,
     include=["app.tasks"],
 )
-celery_app.conf.update(
-    task_serializer="json",
-    result_serializer="json",
-    accept_content=["json"],
-    task_acks_late=True,
-    task_reject_on_worker_lost=True,
-    task_acks_on_failure_or_timeout=True,
-    worker_prefetch_multiplier=1,
-    task_track_started=True,
-    worker_cancel_long_running_tasks_on_connection_loss=True,
-    broker_transport_options={
+_celery_config = {
+    "task_serializer": "json",
+    "result_serializer": "json",
+    "accept_content": ["json"],
+    "task_acks_late": True,
+    "task_reject_on_worker_lost": True,
+    "task_acks_on_failure_or_timeout": True,
+    "worker_prefetch_multiplier": 1,
+    "task_track_started": True,
+    "worker_cancel_long_running_tasks_on_connection_loss": True,
+    "broker_transport_options": {
         "socket_connect_timeout": 5,
         "socket_timeout": 5,
         "visibility_timeout": PROCESSING_LEASE_SECONDS,
     },
-    result_backend_transport_options={"visibility_timeout": PROCESSING_LEASE_SECONDS},
-    visibility_timeout=PROCESSING_LEASE_SECONDS,
-)
+    "result_backend_transport_options": {"visibility_timeout": PROCESSING_LEASE_SECONDS},
+    "visibility_timeout": PROCESSING_LEASE_SECONDS,
+}
+if _redis_tls is not None:
+    _celery_config["broker_use_ssl"] = _redis_tls
+    _celery_config["redis_backend_use_ssl"] = _redis_tls
+celery_app.conf.update(**_celery_config)
 
 
 @worker_ready.connect

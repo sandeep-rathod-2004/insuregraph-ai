@@ -17,11 +17,14 @@ COPY app ./app
 COPY migrations ./migrations
 COPY alembic.ini ./alembic.ini
 
-RUN groupadd --system --gid 10001 insuregraph \
+# Render mounts Docker Secret Files with group ID 1000.
+RUN if ! getent group 1000 >/dev/null; then groupadd --gid 1000 render-secrets; fi \
+    && groupadd --system --gid 10001 insuregraph \
     && useradd --system --uid 10001 --gid 10001 --home-dir /home/insuregraph --create-home insuregraph \
+    && usermod --append --groups 1000 insuregraph \
     && mkdir -p /data/uploads \
     && chown -R insuregraph:insuregraph /data /home/insuregraph
 
-USER 10001:10001
+USER insuregraph
 
 CMD ["celery", "-A", "app.celery_app.celery_app", "worker", "--loglevel=INFO", "--concurrency=1"]

@@ -2,7 +2,6 @@ import logging
 import os
 from hashlib import sha256
 from datetime import timedelta
-from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
 
@@ -13,6 +12,7 @@ from sqlalchemy.orm import Session
 from . import database
 from .db_models import Document, ProcessingJob, utc_now
 from .document_service import process_document
+from .storage import read_source
 
 logger = logging.getLogger("insuregraph.processing_jobs")
 
@@ -20,6 +20,11 @@ PROCESSING_LEASE_SECONDS = int(os.getenv("PROCESSING_LEASE_SECONDS", "60"))
 PROCESSING_HEARTBEAT_SECONDS = max(1, PROCESSING_LEASE_SECONDS // 3)
 PROCESSING_RECOVERY_INTERVAL_SECONDS = int(os.getenv("PROCESSING_RECOVERY_INTERVAL_SECONDS", "5"))
 OUTBOX_DISPATCH_LEASE_SECONDS = 30
+ACTIVE_JOB_STATUSES = ("PENDING", "QUEUED", "PROCESSING")
+
+
+class ProcessingJobConflict(Exception):
+    pass
 
 if not 15 <= PROCESSING_LEASE_SECONDS <= 3600:
     raise ValueError("PROCESSING_LEASE_SECONDS must be between 15 and 3600.")
@@ -28,6 +33,16 @@ if PROCESSING_RECOVERY_INTERVAL_SECONDS < 1:
 
 
 def create_processing_job(db: Session, document: Document, max_attempts: int = 3) -> ProcessingJob:
+    active_job = db.scalar(
+        select(ProcessingJob.id)
+        .where(
+            ProcessingJob.document_id == document.id,
+            ProcessingJob.status.in_(ACTIVE_JOB_STATUSES),
+        )
+        .limit(1)
+    )
+    if active_job is not None:
+        raise ProcessingJobConflict("An active processing job already exists for this document.")
     job = ProcessingJob(
         id=str(uuid4()),
         document_id=document.id,
@@ -38,6 +53,33 @@ def create_processing_job(db: Session, document: Document, max_attempts: int = 3
     document.task_id = job.id
     db.add(job)
     return job
+
+
+def create_retry_processing_job(
+    db: Session,
+    document: Document,
+    max_attempts: int = 3,
+) -> ProcessingJob:
+    expected_task_id = document.task_id
+    expected_task = (
+        Document.task_id.is_(None)
+        if expected_task_id is None
+        else Document.task_id == expected_task_id
+    )
+    changed = db.execute(
+        update(Document)
+        .where(
+            Document.id == document.id,
+            Document.status == document.status,
+            expected_task,
+        )
+        .values(status="PENDING", progress=0, error=None, task_id=None)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if changed != 1:
+        raise ProcessingJobConflict("The document changed while its retry was being submitted.")
+    db.refresh(document)
+    return create_processing_job(db, document, max_attempts=max_attempts)
 
 
 def _safe_error(exc: Exception, code: str) -> dict:
@@ -213,6 +255,56 @@ def recover_processing_jobs() -> dict[str, int]:
 def _claim_job(job_id: str, lease_owner: str) -> tuple[bool, str]:
     now = utc_now()
     with database.SessionLocal() as db:
+        job = db.get(ProcessingJob, job_id)
+        if job is None:
+            return False, "MISSING"
+        document = db.get(Document, job.document_id)
+        if document is None:
+            return False, "MISSING"
+        if job.status == "COMPLETED":
+            db.rollback()
+            return False, "COMPLETED"
+        if document.status == "COMPLETED" and job.status in ACTIVE_JOB_STATUSES:
+            db.execute(
+                update(ProcessingJob)
+                .where(ProcessingJob.id == job_id, ProcessingJob.status.in_(ACTIVE_JOB_STATUSES))
+                .values(
+                    status="COMPLETED",
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    heartbeat_at=None,
+                    dispatching_until=None,
+                    next_attempt_at=None,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
+            return False, "COMPLETED"
+        if document.status == "COMPLETED":
+            db.rollback()
+            return False, job.status
+        if document.task_id is not None and document.task_id != job_id:
+            db.execute(
+                update(ProcessingJob)
+                .where(ProcessingJob.id == job_id, ProcessingJob.status.in_(ACTIVE_JOB_STATUSES))
+                .values(
+                    status="FAILED",
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    heartbeat_at=None,
+                    dispatching_until=None,
+                    next_attempt_at=None,
+                    last_error=_safe_error(
+                        ProcessingJobConflict("The job was superseded by a newer document retry."),
+                        "JOB_SUPERSEDED",
+                    ),
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
+            return False, "FAILED"
         changed = db.execute(
             update(ProcessingJob)
             .where(
@@ -285,7 +377,14 @@ def execute_processing_job(job_id: str, password: str | None = None) -> dict:
     if database.engine.dialect.name != "postgresql":
         return _execute_with_lease(job_id, password)
 
-    lock_key = int.from_bytes(sha256(job_id.encode("utf-8")).digest()[:8], "big", signed=True)
+    with database.SessionLocal() as db:
+        document_id = db.scalar(
+            select(ProcessingJob.document_id).where(ProcessingJob.id == job_id)
+        )
+    if document_id is None:
+        return _execute_with_lease(job_id, password)
+
+    lock_key = _document_advisory_lock_key(document_id)
     with database.engine.connect() as lock_connection:
         acquired = bool(lock_connection.scalar(select(func.pg_try_advisory_lock(lock_key))))
         if not acquired:
@@ -299,6 +398,14 @@ def execute_processing_job(job_id: str, password: str | None = None) -> dict:
             except Exception:
                 lock_connection.invalidate()
                 raise
+
+
+def _document_advisory_lock_key(document_id: str) -> int:
+    return int.from_bytes(
+        sha256(f"document:{document_id}".encode("utf-8")).digest()[:8],
+        "big",
+        signed=True,
+    )
 
 
 def _execute_with_lease(job_id: str, password: str | None) -> dict:
@@ -316,10 +423,7 @@ def _execute_with_lease(job_id: str, password: str | None) -> dict:
             document = db.get(Document, job.document_id) if job is not None else None
             if document is None or not document.source_path:
                 raise FileNotFoundError("The retained source file is unavailable.")
-            path = Path(document.source_path)
-            if not path.is_file():
-                raise FileNotFoundError("The retained source file is unavailable.")
-            payload = path.read_bytes()
+            payload = read_source(document.source_path)
             processed = process_document(db, document.id, payload, password)
 
             completed = db.execute(

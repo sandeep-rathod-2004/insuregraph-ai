@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
@@ -8,11 +10,14 @@ import networkx as nx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, func, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app.auth import hash_password, verify_password
-from app.db_models import Base, Document, DocumentChunk, GraphEdge, GraphNode, ProcessingJob, utc_now
+from app.db_models import (
+    Base, Document, DocumentChunk, DocumentDeletion, GraphEdge, GraphNode,
+    ProcessingJob, WorkflowRun, utc_now,
+)
 from app.evaluation import prf, run_evaluation
 from app.knowledge_graph import shortest_path, traverse
 from app.llm import generate_answer
@@ -22,7 +27,7 @@ from app.retrieval import Retriever
 
 @pytest.fixture
 def api_client(tmp_path, monkeypatch):
-    from app import auth, database, main, providers
+    from app import auth, database, main, providers, storage
     from app.state import state
 
     engine = create_engine(
@@ -41,7 +46,8 @@ def api_client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "initialize_database", lambda: Base.metadata.create_all(engine))
     monkeypatch.setattr(main, "SessionLocal", TestSession)
     monkeypatch.setattr(database, "SessionLocal", TestSession)
-    monkeypatch.setattr(main, "DATA_DIR", tmp_path / "source-files")
+    monkeypatch.setattr(storage, "DATA_DIR", tmp_path / "source-files")
+    monkeypatch.setattr(storage, "STORAGE_BACKEND", "local")
     monkeypatch.setattr(main, "CELERY_ENABLED", False)
     monkeypatch.setattr(main, "AUTH_ENABLED", False)
     monkeypatch.setattr(auth, "AUTH_ENABLED", False)
@@ -567,6 +573,400 @@ def test_upload_rejects_too_many_files(api_client, monkeypatch):
     assert response.json()["detail"]["code"] == "TOO_MANY_FILES"
 
 
+def test_upload_request_limit_rejects_declared_and_streamed_oversize_bodies():
+    from app.main import UploadRequestSizeLimitMiddleware
+
+    async def terminal_app(_scope, receive, _send):
+        while True:
+            message = await receive()
+            if message["type"] != "http.request" or not message.get("more_body", False):
+                break
+
+    async def run(scope, messages, max_bytes=5):
+        sent = []
+
+        async def receive():
+            return messages.pop(0)
+
+        async def send(message):
+            sent.append(message)
+
+        middleware = UploadRequestSizeLimitMiddleware(terminal_app, max_bytes)
+        await middleware(scope, receive, send)
+        return sent
+
+    declared = asyncio.run(run(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/documents/upload",
+            "headers": [(b"content-length", b"6")],
+        },
+        [],
+    ))
+    assert declared[0]["status"] == 413
+
+    streamed = asyncio.run(run(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/documents/upload",
+            "headers": [],
+        },
+        [
+            {"type": "http.request", "body": b"1234", "more_body": True},
+            {"type": "http.request", "body": b"56", "more_body": False},
+        ],
+    ))
+    assert streamed[0]["status"] == 413
+    assert b"upload_request_too_large" in streamed[1]["body"]
+
+
+def test_storage_outage_does_not_report_retry_source_as_missing_or_delete_record(
+    api_client, monkeypatch
+):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    from app import deletion_jobs
+
+    upload = client.post(
+        "/api/documents/upload",
+        files=[("files", ("retained.txt", b"Policy PL-778 is active.", "text/plain"))],
+    )
+    document = upload.json()["results"][0]
+    with session_factory() as db:
+        stored = db.get(Document, document["id"])
+        stored.status = "FAILED"
+        job = db.get(ProcessingJob, stored.task_id)
+        job.status = "FAILED"
+        db.commit()
+
+    def storage_unavailable(_source_key):
+        raise main.StorageError("not shown")
+
+    monkeypatch.setattr(main, "source_exists", storage_unavailable)
+    retry = client.post(f"/api/documents/{document['id']}/retry")
+
+    assert retry.status_code == 503
+    assert retry.json()["detail"] == "Document storage is temporarily unavailable."
+    with session_factory() as db:
+        assert db.get(Document, document["id"]) is not None
+
+    with session_factory() as db:
+        source_path = db.get(Document, document["id"]).source_path
+
+    original_remove_source = deletion_jobs.remove_source
+    monkeypatch.setattr(deletion_jobs, "remove_source", storage_unavailable)
+    deletion = client.delete(f"/api/documents/{document['id']}")
+
+    assert deletion.status_code == 202
+    assert deletion.json()["cleanup_status"] == "PENDING"
+    with session_factory() as db:
+        assert db.get(Document, document["id"]) is None
+        outbox = db.get(DocumentDeletion, document["id"])
+        assert outbox is not None
+        assert outbox.status == "PENDING"
+        assert outbox.last_error["error_code"] == "STORAGE_DELETE_FAILED"
+    assert Path(source_path).is_file()
+
+    monkeypatch.setattr(deletion_jobs, "remove_source", original_remove_source)
+    completed = client.delete(f"/api/documents/{document['id']}")
+    assert completed.status_code == 200
+    assert not Path(source_path).exists()
+    with session_factory() as db:
+        assert db.get(DocumentDeletion, document["id"]).status == "COMPLETED"
+
+
+def test_delete_vector_failure_keeps_durable_cleanup_retry(api_client, monkeypatch):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import deletion_jobs
+
+    upload = client.post(
+        "/api/documents/upload",
+        files=[("files", ("vector-failure.txt", b"Policy PL-779 is active.", "text/plain"))],
+    )
+    document = upload.json()["results"][0]
+    with session_factory() as db:
+        source_path = db.get(Document, document["id"]).source_path
+
+    monkeypatch.setattr(deletion_jobs.retriever, "delete_document", lambda _id: False)
+    failed = client.delete(f"/api/documents/{document['id']}")
+    assert failed.status_code == 202
+    with session_factory() as db:
+        outbox = db.get(DocumentDeletion, document["id"])
+        assert outbox.status == "PENDING"
+        assert outbox.last_error["error_code"] == "VECTOR_DELETE_FAILED"
+        assert db.get(Document, document["id"]) is None
+    assert Path(source_path).is_file()
+
+    monkeypatch.setattr(deletion_jobs.retriever, "delete_document", lambda _id: True)
+    with session_factory() as db:
+        outbox = db.get(DocumentDeletion, document["id"])
+        outbox.next_attempt_at = utc_now() - timedelta(seconds=1)
+        db.commit()
+    recovered = deletion_jobs.recover_document_deletions()
+    assert recovered == {"completed": 1, "pending": 0, "failed": 0}
+    with session_factory() as db:
+        assert db.get(DocumentDeletion, document["id"]).status == "COMPLETED"
+    assert not Path(source_path).exists()
+    assert client.delete(f"/api/documents/{document['id']}").status_code == 200
+
+
+def test_exhausted_deletion_can_be_safely_retried(api_client, monkeypatch):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import deletion_jobs
+
+    upload = client.post(
+        "/api/documents/upload",
+        files=[("files", ("exhausted-delete.txt", b"Policy PL-781 is active.", "text/plain"))],
+    )
+    document_id = upload.json()["results"][0]["id"]
+    with session_factory() as db:
+        source_path = db.get(Document, document_id).source_path
+
+    monkeypatch.setattr(deletion_jobs.retriever, "delete_document", lambda _id: False)
+    first = client.delete(f"/api/documents/{document_id}")
+    assert first.status_code == 202
+    for attempt in range(2, 6):
+        with session_factory() as db:
+            deletion = db.get(DocumentDeletion, document_id)
+            deletion.next_attempt_at = utc_now() - timedelta(seconds=1)
+            db.commit()
+        result = deletion_jobs.process_document_deletion(document_id)
+        expected_status = "FAILED" if attempt == 5 else "PENDING"
+        assert result["status"] == expected_status
+
+    with session_factory() as db:
+        deletion = db.get(DocumentDeletion, document_id)
+        assert deletion.status == "FAILED"
+        assert deletion.attempts == 5
+        assert db.get(Document, document_id) is None
+    assert Path(source_path).is_file()
+
+    monkeypatch.setattr(deletion_jobs.retriever, "delete_document", lambda _id: True)
+    retried = client.delete(f"/api/documents/{document_id}")
+    assert retried.status_code == 200
+    with session_factory() as db:
+        deletion = db.get(DocumentDeletion, document_id)
+        assert deletion.status == "COMPLETED"
+        assert deletion.attempts == 1
+        assert db.get(Document, document_id) is None
+    assert not Path(source_path).exists()
+
+
+def test_delete_graph_transaction_failure_restores_database_and_memory(api_client, monkeypatch):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import deletion_jobs
+    from app.state import state
+
+    upload = client.post(
+        "/api/documents/upload",
+        files=[("files", ("graph-failure.txt", b"Claim CLM-778 is assigned to Northwind.", "text/plain"))],
+    )
+    document = upload.json()["results"][0]
+    graph_before = set(state.graph.nodes)
+    remove_graph = deletion_jobs.remove_document_graph
+
+    def remove_then_fail(db, document_id):
+        remove_graph(db, document_id)
+        raise RuntimeError("sensitive graph backend diagnostic")
+
+    monkeypatch.setattr(deletion_jobs, "remove_document_graph", remove_then_fail)
+    response = client.delete(f"/api/documents/{document['id']}")
+
+    assert response.status_code == 503
+    with session_factory() as db:
+        assert db.get(Document, document["id"]) is not None
+        assert db.get(DocumentDeletion, document["id"]) is None
+    assert set(state.graph.nodes) == graph_before
+
+
+def test_delete_database_commit_failure_preserves_document(api_client, monkeypatch):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+    from sqlalchemy.orm import Session
+
+    upload = client.post(
+        "/api/documents/upload",
+        files=[("files", ("commit-failure.txt", b"Policy PL-780 is active.", "text/plain"))],
+    )
+    document = upload.json()["results"][0]
+    original_commit = Session.commit
+
+    def fail_deletion_commit(session):
+        if any(isinstance(item, DocumentDeletion) for item in session.new):
+            raise RuntimeError("database commit failed")
+        return original_commit(session)
+
+    monkeypatch.setattr(Session, "commit", fail_deletion_commit)
+    response = client.delete(f"/api/documents/{document['id']}")
+
+    assert response.status_code == 503
+    with session_factory() as db:
+        assert db.get(Document, document["id"]) is not None
+        assert db.get(DocumentDeletion, document["id"]) is None
+
+
+def test_workflow_unexpected_failure_is_persisted_without_exposing_exception(
+    api_client, monkeypatch, caplog
+):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+
+    def fail_workflow(*_args, **_kwargs):
+        raise RuntimeError("private document content and credentials")
+
+    monkeypatch.setattr(main, "run_workflow", fail_workflow)
+    response = client.post("/api/workflow/run", json={"question": "What is in this file?"})
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == {
+        "code": "workflow_failed",
+        "message": "Workflow execution failed.",
+    }
+    with session_factory() as db:
+        run = db.scalar(select(WorkflowRun))
+        assert run.status == "FAILED"
+        assert run.error == "Workflow execution failed."
+        assert run.error_code == "workflow_failed"
+        assert run.error_type == "RuntimeError"
+    assert "private document content and credentials" not in caplog.text
+
+
+def test_workflow_failure_recording_database_outage_is_recovered_later(
+    api_client, monkeypatch
+):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    from app import workflow_runs
+    import app.workflow_runs as workflow_module
+
+    monkeypatch.setattr(
+        main,
+        "run_workflow",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("internal detail")),
+    )
+    original_record = workflow_module.record_workflow_failure
+
+    def fail_failure_record(run_id, exc):
+        configured_factory = workflow_runs.database.SessionLocal
+        workflow_runs.database.SessionLocal = lambda: (_ for _ in ()).throw(
+            RuntimeError("database secret diagnostic")
+        )
+        try:
+            return original_record(run_id, exc)
+        finally:
+            workflow_runs.database.SessionLocal = configured_factory
+
+    monkeypatch.setattr(main, "record_workflow_failure", fail_failure_record)
+    response = client.post("/api/workflow/run", json={"question": "What is in this file?"})
+    assert response.status_code == 500
+    with session_factory() as db:
+        run = db.scalar(select(WorkflowRun))
+        assert run.status == "PROCESSING"
+
+    assert workflow_runs.recover_stale_workflows(stale_after_seconds=-1) == 1
+    with session_factory() as db:
+        run = db.scalar(select(WorkflowRun))
+        assert run.status == "FAILED"
+        assert run.error_code == "workflow_interrupted"
+        assert run.error_type == "RecoveryTimeout"
+
+
+def test_workflow_can_be_retried_after_safe_failure(api_client, monkeypatch):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    calls = 0
+
+    def fail_once(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("first execution failed")
+        return {"trace": [], "answer": "retry succeeded"}
+
+    monkeypatch.setattr(main, "run_workflow", fail_once)
+    first = client.post("/api/workflow/run", json={"question": "Retry this workflow"})
+    second = client.post("/api/workflow/run", json={"question": "Retry this workflow"})
+
+    assert first.status_code == 500
+    assert second.status_code == 200
+    with session_factory() as db:
+        statuses = db.scalars(select(WorkflowRun.status)).all()
+        assert sorted(statuses) == ["COMPLETED", "FAILED"]
+
+
+def test_workflow_heartbeat_renews_long_running_run(api_client, monkeypatch):
+    _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import workflow_runs
+
+    monkeypatch.setattr(workflow_runs, "WORKFLOW_HEARTBEAT_SECONDS", 0.01)
+    initial = utc_now() - timedelta(hours=2)
+    run = WorkflowRun(
+        id="long-running-heartbeat",
+        question="long-running workflow",
+        status="PROCESSING",
+        created_at=initial,
+        heartbeat_at=initial,
+    )
+    with session_factory() as db:
+        db.add(run)
+        db.commit()
+        initial_heartbeat = db.get(WorkflowRun, run.id).heartbeat_at
+
+    with workflow_runs.workflow_heartbeat(run.id):
+        time.sleep(0.12)
+        with session_factory() as db:
+            active = db.get(WorkflowRun, run.id)
+            assert active.status == "PROCESSING"
+            assert active.heartbeat_at.replace(
+                tzinfo=initial_heartbeat.tzinfo
+            ) > initial_heartbeat
+        assert workflow_runs.recover_stale_workflows(stale_after_seconds=0.08) == 0
+
+    with session_factory() as db:
+        assert db.get(WorkflowRun, run.id).status == "PROCESSING"
+
+
+def test_long_running_workflow_is_not_marked_stale(api_client, monkeypatch):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    from app import workflow_runs
+
+    monkeypatch.setattr(workflow_runs, "WORKFLOW_HEARTBEAT_SECONDS", 0.01)
+
+    def long_run(*_args, **_kwargs):
+        time.sleep(0.15)
+        assert workflow_runs.recover_stale_workflows(stale_after_seconds=0.08) == 0
+        return {"trace": [], "answer": "finished"}
+
+    monkeypatch.setattr(main, "run_workflow", long_run)
+    response = client.post("/api/workflow/run", json={"question": "long-running workflow"})
+
+    assert response.status_code == 200
+    with session_factory() as db:
+        run = db.scalar(select(WorkflowRun))
+        assert run.status == "COMPLETED"
+
+
+def test_genuinely_stale_workflow_is_recovered(api_client):
+    _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import workflow_runs
+
+    stale = utc_now() - timedelta(hours=2)
+    run = WorkflowRun(
+        id="genuinely-stale-workflow",
+        question="interrupted workflow",
+        status="PROCESSING",
+        created_at=stale,
+        heartbeat_at=stale,
+    )
+    with session_factory() as db:
+        db.add(run)
+        db.commit()
+
+    assert workflow_runs.recover_stale_workflows() == 1
+    with session_factory() as db:
+        recovered = db.get(WorkflowRun, run.id)
+        assert recovered.status == "FAILED"
+        assert recovered.error_code == "workflow_interrupted"
+        assert recovered.error_type == "RecoveryTimeout"
+
+
 def test_api_rate_limit_returns_retryable_error(api_client, monkeypatch):
     client, _session_factory, _engine, main, _auth, _providers = api_client
     monkeypatch.setattr(main, "RATE_LIMIT_PER_MINUTE", 1)
@@ -861,7 +1261,7 @@ def test_duplicate_processing_job_submission_is_deduplicated(api_client, monkeyp
 
 def test_stale_job_is_requeued_and_effects_remain_idempotent(api_client, tmp_path, monkeypatch):
     _client, session_factory, _engine, _main, _auth, _providers = api_client
-    from app import tasks
+    from app import storage, tasks
     from app.celery_app import celery_app
     from app.processing_jobs import create_processing_job, execute_processing_job, recover_processing_jobs
 
@@ -878,7 +1278,8 @@ def test_stale_job_is_requeued_and_effects_remain_idempotent(api_client, tmp_pat
         def Producer(self):
             return self
 
-    source = tmp_path / "recover.txt"
+    source = Path(storage.DATA_DIR) / "recover.txt"
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text("Claim CLM-881 is assigned to Northwind Ltd.", encoding="utf-8")
     monkeypatch.setattr(celery_app, "connection_for_write", BrokerConnection)
     monkeypatch.setattr(tasks.process_document_task, "apply_async", lambda **_kwargs: None)
@@ -921,9 +1322,11 @@ def test_stale_job_is_requeued_and_effects_remain_idempotent(api_client, tmp_pat
 
 def test_concurrent_workers_cannot_claim_one_job_twice(api_client, tmp_path):
     _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import storage
     from app.processing_jobs import create_processing_job, execute_processing_job
 
-    source = tmp_path / "concurrent-job.txt"
+    source = Path(storage.DATA_DIR) / "concurrent-job.txt"
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text("Claim CLM-990 is assigned to Northwind Ltd.", encoding="utf-8")
     with session_factory() as db:
         document = Document(
@@ -946,11 +1349,156 @@ def test_concurrent_workers_cannot_claim_one_job_twice(api_client, tmp_path):
         assert job.attempts == 1
 
 
-def test_transient_job_failures_preserve_error_and_stop_at_retry_limit(api_client, tmp_path, monkeypatch):
+def test_active_processing_jobs_are_unique_per_document(api_client):
     _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app.processing_jobs import create_processing_job
+
+    with session_factory() as db:
+        document = Document(id="single-active-job", filename="single.txt", status="PENDING")
+        db.add(document)
+        first = create_processing_job(db, document)
+        db.commit()
+        first_id = first.id
+
+    with session_factory() as db:
+        duplicate = ProcessingJob(
+            id="different-job-same-document",
+            document_id="single-active-job",
+            status="QUEUED",
+        )
+        db.add(duplicate)
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+    with session_factory() as db:
+        assert db.get(ProcessingJob, first_id).status == "PENDING"
+        assert db.get(ProcessingJob, "different-job-same-document") is None
+
+
+def test_active_job_unique_index_compiles_for_postgres_and_sqlite():
+    from sqlalchemy.dialects import postgresql, sqlite
+    from sqlalchemy.schema import CreateIndex
+
+    index = next(
+        index
+        for index in ProcessingJob.__table__.indexes
+        if index.name == "uq_processing_jobs_one_active_per_document"
+    )
+    for dialect in (postgresql.dialect(), sqlite.dialect()):
+        statement = str(CreateIndex(index).compile(dialect=dialect))
+        assert "CREATE UNIQUE INDEX" in statement
+        assert "WHERE status IN ('PENDING', 'QUEUED', 'PROCESSING')" in statement
+
+
+def test_postgres_worker_lock_uses_document_id_for_different_jobs(api_client, monkeypatch):
+    _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import database
     import app.processing_jobs as processing_jobs
 
-    source = tmp_path / "retry-job.txt"
+    with session_factory() as db:
+        document = Document(id="document-lock-scope", filename="lock.txt", status="PENDING")
+        db.add(document)
+        first = processing_jobs.create_processing_job(db, document)
+        db.commit()
+        first_id = first.id
+        first.status = "COMPLETED"
+        second = ProcessingJob(
+            id="second-job-for-document",
+            document_id=document.id,
+            status="COMPLETED",
+        )
+        db.add(second)
+        db.commit()
+
+    keys = []
+
+    class LockConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def scalar(self, _statement):
+            return True
+
+        def commit(self):
+            return None
+
+    fake_engine = SimpleNamespace(
+        dialect=SimpleNamespace(name="postgresql"),
+        connect=lambda: LockConnection(),
+    )
+    monkeypatch.setattr(database, "engine", fake_engine)
+    monkeypatch.setattr(
+        processing_jobs,
+        "_document_advisory_lock_key",
+        lambda document_id: keys.append(document_id) or 123,
+    )
+    monkeypatch.setattr(
+        processing_jobs,
+        "_execute_with_lease",
+        lambda job_id, password: {"job_id": job_id, "status": "COMPLETED"},
+    )
+
+    assert processing_jobs.execute_processing_job(first_id)["status"] == "COMPLETED"
+    assert processing_jobs.execute_processing_job("second-job-for-document")["status"] == "COMPLETED"
+    assert keys == ["document-lock-scope", "document-lock-scope"]
+
+
+def test_simultaneous_retry_requests_create_one_active_job(api_client, monkeypatch):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    from threading import Barrier
+
+    barrier = Barrier(2)
+    monkeypatch.setattr(main, "CELERY_ENABLED", True)
+
+    def wait_for_both_retries(_path):
+        barrier.wait(timeout=10)
+        return True
+
+    monkeypatch.setattr(main, "source_exists", wait_for_both_retries)
+    dispatched = []
+    monkeypatch.setattr(main, "dispatch_job", lambda job_id: dispatched.append(job_id) or True)
+    with session_factory() as db:
+        document = Document(
+            id="retry-race-document",
+            filename="retry.txt",
+            source_path="local-test-source",
+            status="FAILED",
+        )
+        db.add(document)
+        db.commit()
+
+    def retry():
+        return client.post("/api/documents/retry-race-document/retry")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(lambda _index: retry(), range(2)))
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    with session_factory() as db:
+        document = db.get(Document, "retry-race-document")
+        active_jobs = db.scalars(
+            select(ProcessingJob).where(
+                ProcessingJob.document_id == document.id,
+                ProcessingJob.status.in_(("PENDING", "QUEUED", "PROCESSING")),
+            )
+        ).all()
+        assert document.status == "QUEUED"
+        assert len(active_jobs) == 1
+        assert document.task_id == active_jobs[0].id
+    assert len(dispatched) == 1
+
+
+def test_transient_job_failures_preserve_error_and_stop_at_retry_limit(api_client, tmp_path, monkeypatch):
+    _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app import storage
+    import app.processing_jobs as processing_jobs
+
+    source = Path(storage.DATA_DIR) / "retry-job.txt"
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text("Claim CLM-401 is active.", encoding="utf-8")
     with session_factory() as db:
         document = Document(

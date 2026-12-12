@@ -1,5 +1,7 @@
+import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -9,7 +11,147 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import func, select, text
+from redis import Redis
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import sessionmaker
+
+
+CRASH_TEST_CONFIRMATION = "I_CONFIRM_DEDICATED_DISPOSABLE_POSTGRES_AND_REDIS"
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.casefold() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_crash_test_targets(environment: dict[str, str]) -> tuple[str, str]:
+    database_url = environment.get("INSUREGRAPH_CRASH_TEST_DATABASE_URL", "").strip()
+    redis_url = environment.get("INSUREGRAPH_CRASH_TEST_REDIS_URL", "").strip()
+    confirmation = environment.get("INSUREGRAPH_CRASH_TEST_CONFIRMATION", "")
+    if not database_url or not redis_url:
+        raise ValueError("Dedicated crash-test PostgreSQL and Redis URLs are required.")
+    if confirmation != CRASH_TEST_CONFIRMATION:
+        raise ValueError("Explicit confirmation of disposable crash-test resources is required.")
+
+    try:
+        database = make_url(database_url)
+        redis = make_url(redis_url)
+    except Exception:
+        raise ValueError("Crash-test service URLs are malformed.") from None
+
+    if database.drivername not in {"postgresql", "postgresql+psycopg"}:
+        raise ValueError("The crash-test database must use PostgreSQL.")
+    if not _is_loopback_host(database.host):
+        raise ValueError("Crash-test services must use dedicated loopback endpoints.")
+    database_name = (database.database or "").casefold()
+    if not re.search(r"(?:^|[_-])(test|crash|disposable)(?:$|[_-])", database_name):
+        raise ValueError("The crash-test database name must identify a test or disposable database.")
+
+    if redis.drivername not in {"redis", "rediss"}:
+        raise ValueError("The crash-test broker must use Redis or Redis TLS.")
+    if not _is_loopback_host(redis.host):
+        raise ValueError("Crash-test services must use dedicated loopback endpoints.")
+
+    targets = " ".join(
+        (database.host or "", database_name, redis.host or "", redis.database or "")
+    ).casefold()
+    if re.search(r"supabase|aiven|upstash|render|(?:^|[^a-z])(prod|production|shared)(?:$|[^a-z])", targets):
+        raise ValueError("Production and shared crash-test targets are not permitted.")
+    return database_url, redis_url
+
+
+def _test_subprocess_environment(
+    database_url: str,
+    redis_url: str,
+    backend_path: str,
+    data_dir: Path,
+) -> dict[str, str]:
+    inherited_keys = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOME")
+    environment = {key: os.environ[key] for key in inherited_keys if key in os.environ}
+    environment.update({
+        "PYTHONPATH": backend_path,
+        "PYTHONUNBUFFERED": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "APP_ENV": "test",
+        "DATABASE_URL": database_url,
+        "DATABASE_AUTO_CREATE": "false",
+        "REDIS_URL": redis_url,
+        "CELERY_ENABLED": "true",
+        "AUTH_ENABLED": "false",
+        "STORAGE_BACKEND": "local",
+        "DATA_DIR": str(data_dir.resolve()),
+        "ASYNC_PROCESSING_THRESHOLD_MB": "0",
+        "PROCESSING_LEASE_SECONDS": "15",
+        "PROCESSING_RECOVERY_INTERVAL_SECONDS": "1",
+        "USE_SENTENCE_TRANSFORMERS": "false",
+        "CHROMA_PERSIST_DIR": "",
+        "NEO4J_URI": "",
+        "GEMINI_API_KEY": "",
+        "OPENAI_API_KEY": "",
+        "SUPABASE_URL": "",
+        "SUPABASE_SERVICE_ROLE_KEY": "",
+        "SUPABASE_STORAGE_BUCKET": "",
+        "INSUREGRAPH_RUN_LIVE_LLM_TESTS": "false",
+    })
+    return environment
+
+
+def _psycopg_url(database_url: str):
+    url = make_url(database_url)
+    if url.drivername == "postgresql":
+        return url.set(drivername="postgresql+psycopg")
+    return url
+
+
+def test_crash_recovery_requires_explicit_disposable_services():
+    with pytest.raises(ValueError, match="Dedicated crash-test"):
+        _validate_crash_test_targets({})
+
+
+@pytest.mark.parametrize(
+    "database_url,redis_url,error",
+    [
+        (
+            "postgresql://db.supabase.co/insuregraph_test",
+            "redis://127.0.0.1:56379/0",
+            "loopback",
+        ),
+        (
+            "postgresql://127.0.0.1:55432/insuregraph_crash_test",
+            "rediss://cache.aivencloud.com:1234/0",
+            "loopback",
+        ),
+        (
+            "postgresql://127.0.0.1:55432/insuregraph_production",
+            "redis://127.0.0.1:56379/0",
+            "database name",
+        ),
+    ],
+)
+def test_crash_recovery_rejects_production_service_endpoints(database_url, redis_url, error):
+    environment = {
+        "INSUREGRAPH_CRASH_TEST_DATABASE_URL": database_url,
+        "INSUREGRAPH_CRASH_TEST_REDIS_URL": redis_url,
+        "INSUREGRAPH_CRASH_TEST_CONFIRMATION": CRASH_TEST_CONFIRMATION,
+    }
+    with pytest.raises(ValueError, match=error):
+        _validate_crash_test_targets(environment)
+
+
+def test_crash_recovery_accepts_confirmed_local_disposable_services():
+    environment = {
+        "INSUREGRAPH_CRASH_TEST_DATABASE_URL": "postgresql+psycopg://127.0.0.1:55432/insuregraph_crash_test",
+        "INSUREGRAPH_CRASH_TEST_REDIS_URL": "redis://127.0.0.1:56379/0",
+        "INSUREGRAPH_CRASH_TEST_CONFIRMATION": CRASH_TEST_CONFIRMATION,
+    }
+    assert _validate_crash_test_targets(environment)
 
 
 def _free_port() -> int:
@@ -18,56 +160,37 @@ def _free_port() -> int:
         return int(listener.getsockname()[1])
 
 
-def test_real_celery_worker_crash_recovers_from_database_lease(tmp_path, monkeypatch):
+def test_real_celery_worker_crash_recovers_from_database_lease(tmp_path):
     if os.getenv("INSUREGRAPH_RUN_CRASH_RECOVERY_TESTS", "").lower() != "true":
         pytest.skip(
-            "Crash recovery integration is NOT VERIFIED; opt in with a dedicated PostgreSQL database and Redis instance."
+            "Crash recovery integration is opt-in and requires dedicated disposable local services."
         )
 
-    from app.config import DATABASE_URL, REDIS_URL
+    try:
+        database_url, redis_url = _validate_crash_test_targets(os.environ)
+    except ValueError as exc:
+        pytest.fail(str(exc), pytrace=False)
 
-    if not DATABASE_URL.startswith(("postgresql://", "postgresql+")):
-        pytest.skip("Crash recovery integration requires a dedicated PostgreSQL DATABASE_URL.")
-
-    from app import database
-    from app.celery_app import celery_app
     from app.db_models import Document, DocumentChunk, GraphEdge, ProcessingJob
     from app.graph_store import remove_document_graph
-    from app.processing_jobs import create_processing_job, dispatch_job
-    from app.retrieval import retriever
-
-    import app.processing_jobs as processing_jobs
-
-    monkeypatch.setattr(processing_jobs, "PROCESSING_LEASE_SECONDS", 15)
-    monkeypatch.setattr(processing_jobs, "PROCESSING_HEARTBEAT_SECONDS", 5)
-    monkeypatch.setattr(processing_jobs, "PROCESSING_RECOVERY_INTERVAL_SECONDS", 1)
-    celery_app.conf.update(
-        broker_transport_options={**celery_app.conf.broker_transport_options, "visibility_timeout": 15},
-        result_backend_transport_options={"visibility_timeout": 15},
-        visibility_timeout=15,
-    )
 
     backend_path = str(Path(__file__).resolve().parents[1])
-    log_directory = Path(os.getenv("INSUREGRAPH_CRASH_RECOVERY_LOG_DIR", str(tmp_path)))
+    log_directory = tmp_path / "crash-recovery-logs"
     log_directory.mkdir(parents=True, exist_ok=True)
     report_path = log_directory / "crash-recovery-report.json"
-    process_environment = os.environ.copy()
-    process_environment["PYTHONPATH"] = os.pathsep.join(
-        value for value in (backend_path, process_environment.get("PYTHONPATH", "")) if value
+    process_environment = _test_subprocess_environment(
+        database_url,
+        redis_url,
+        backend_path,
+        tmp_path / "uploaded-data",
     )
-    process_environment["CELERY_ENABLED"] = "true"
-    process_environment["DATABASE_AUTO_CREATE"] = "false"
-    process_environment["ASYNC_PROCESSING_THRESHOLD_MB"] = "0"
-    process_environment["PROCESSING_LEASE_SECONDS"] = "15"
-    process_environment["PROCESSING_RECOVERY_INTERVAL_SECONDS"] = "1"
-    process_environment["USE_SENTENCE_TRANSFORMERS"] = "false"
-    process_environment["CHROMA_PERSIST_DIR"] = ""
-    process_environment["NEO4J_URI"] = ""
+    database_engine = create_engine(_psycopg_url(database_url), pool_pre_ping=True)
+    session_factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
 
     report: dict = {
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
-        "database_url_scheme": DATABASE_URL.split(":", 1)[0],
-        "redis_host": REDIS_URL.rsplit("@", 1)[-1],
+        "database_target": "validated dedicated test endpoint",
+        "redis_target": "validated dedicated test endpoint",
         "lease_seconds": 15,
         "recovery_poll_seconds": 1,
         "automatic_recovery": False,
@@ -90,11 +213,12 @@ def test_real_celery_worker_crash_recovers_from_database_lease(tmp_path, monkeyp
             timeout=120,
             check=False,
         )
-        (log_directory / log_name).write_text(
-            result.stdout + result.stderr,
-            encoding="utf-8",
-        )
-        assert result.returncode == 0, f"alembic {' '.join(arguments)} failed; see {log_directory / log_name}"
+        if result.returncode != 0:
+            (log_directory / log_name).write_text(
+                f"Command failed with exit code {result.returncode}; output withheld.",
+                encoding="utf-8",
+            )
+        assert result.returncode == 0, f"Alembic command failed with exit code {result.returncode}."
         return result
 
     def spawn(command: list[str], log_name: str) -> subprocess.Popen:
@@ -150,24 +274,24 @@ def test_real_celery_worker_crash_recovers_from_database_lease(tmp_path, monkeyp
         pytest.fail(f"Celery worker did not become ready; see {log_directory / log_name}")
 
     def read_job(job_identifier: str) -> tuple[str | None, str | None]:
-        with database.SessionLocal() as db:
+        with session_factory() as db:
             job = db.get(ProcessingJob, job_identifier)
             document = db.get(Document, document_id)
             return (job.status if job else None, document.status if document else None)
 
     try:
-        process_environment["DATA_DIR"] = str(tmp_path / "uploaded-data")
-        process_environment["DATA_DIR"] = str(Path(process_environment["DATA_DIR"]).resolve())
         process_environment["INSUREGRAPH_RUN_CRASH_RECOVERY_TESTS"] = "true"
-        process_environment["INSUREGRAPH_RUN_LIVE_LLM_TESTS"] = "false"
         run_migration(["upgrade", "head"], "alembic-upgrade.log")
         run_migration(["check"], "alembic-check.log")
-        with database.SessionLocal() as db:
+        with session_factory() as db:
             postgres_version = db.scalar(text("SELECT version()"))
             db.execute(text("SELECT 1"))
-        with celery_app.connection_for_write() as connection:
-            connection.ensure_connection(max_retries=0)
-            redis_version = connection.default_channel.client.info("server").get("redis_version")
+        redis_client = Redis.from_url(redis_url, socket_connect_timeout=5, socket_timeout=5)
+        try:
+            redis_client.ping()
+            redis_version = redis_client.info("server").get("redis_version")
+        finally:
+            redis_client.close()
         report["postgres_version"] = postgres_version
         report["redis_version"] = redis_version
         report["migrations"] = "upgrade head and alembic check passed"
@@ -210,7 +334,7 @@ def test_real_celery_worker_crash_recovers_from_database_lease(tmp_path, monkeyp
         report["uploaded_bytes"] = len(content)
         report["upload_status"] = document_result["status"]
 
-        with database.SessionLocal() as db:
+        with session_factory() as db:
             document = db.get(Document, document_id)
             job = db.scalar(
                 select(ProcessingJob).where(ProcessingJob.document_id == document_id)
@@ -265,7 +389,7 @@ def test_real_celery_worker_crash_recovers_from_database_lease(tmp_path, monkeyp
         report["recovery_duration_seconds"] = round(completed_at - worker_killed, 3)
         report["task_duration_seconds"] = round(completed_at - processing_started, 3)
 
-        with database.SessionLocal() as db:
+        with session_factory() as db:
             document = db.get(Document, document_id)
             job = db.get(ProcessingJob, job_id)
             chunks = db.scalars(
@@ -297,8 +421,8 @@ def test_real_celery_worker_crash_recovers_from_database_lease(tmp_path, monkeyp
     except Exception as exc:
         report["outcome"] = "FAILED"
         report["failure_type"] = type(exc).__name__
-        report["failure_message"] = str(exc)
-        raise
+        report["failure_message"] = "See isolated crash-recovery logs for diagnostics."
+        raise RuntimeError("Crash recovery integration failed; inspect its isolated logs.") from None
     finally:
         for process in children:
             if process.poll() is None:
@@ -309,8 +433,7 @@ def test_real_celery_worker_crash_recovers_from_database_lease(tmp_path, monkeyp
             handle.close()
         if document_id is not None:
             try:
-                retriever.delete_document(document_id)
-                with database.SessionLocal() as db:
+                with session_factory() as db:
                     document = db.get(Document, document_id)
                     if document is not None:
                         stored_source = Path(document.source_path).resolve() if document.source_path else None
@@ -328,3 +451,4 @@ def test_real_celery_worker_crash_recovers_from_database_lease(tmp_path, monkeyp
         report["log_directory"] = str(log_directory)
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print("CRASH_RECOVERY_REPORT=" + json.dumps(report, sort_keys=True))
+        database_engine.dispose()

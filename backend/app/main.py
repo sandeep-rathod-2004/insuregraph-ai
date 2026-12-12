@@ -20,17 +20,24 @@ from sqlalchemy.orm import Session
 from .auth import current_user, ensure_auth_configuration, hash_password, issue_token, verify_password
 from .config import (
     APP_NAME, ASYNC_PROCESSING_THRESHOLD_MB, AUTH_ENABLED, CELERY_ENABLED,
-    CORS_ORIGINS, DATA_DIR, DATABASE_AUTO_CREATE, DATABASE_URL, MAX_UPLOAD_FILES,
-    MAX_UPLOAD_MB, REDIS_URL,
+    CORS_ORIGINS, DATABASE_AUTO_CREATE, DATABASE_URL, MAX_UPLOAD_FILES,
+    MAX_UPLOAD_MB, MAX_UPLOAD_REQUEST_MB, REDIS_URL,
     RATE_LIMIT_PER_MINUTE, JWT_EXPIRE_MINUTES,
 )
 from .database import SessionLocal, get_db, initialize_database
 from .db_models import (
-    ChatMessage, Document, DocumentChunk, EvaluationRun, GoldenExample,
-    GraphNode, HumanEvaluation, ProcessingJob, User, WorkflowRun,
+    ChatMessage, Document, DocumentChunk, DocumentDeletion, EvaluationRun,
+    GoldenExample, GraphNode, HumanEvaluation, ProcessingJob, User, WorkflowRun,
+    utc_now,
+)
+from .deletion_jobs import (
+    DocumentDeletionConflict,
+    begin_document_deletion,
+    process_document_deletion,
+    recover_document_deletions,
 )
 from .document_service import chunks_for_owner, document_to_dict
-from .graph_store import remove_document_graph, restore_graph
+from .graph_store import restore_graph
 from .ingestion import ExtractionError
 from .knowledge_graph import add_document_graph, shortest_path, traverse
 from .llm import generate_answer, generate_structured_extract, judge_answer
@@ -41,17 +48,97 @@ from .models import (
 from .providers import ProviderError, provider
 from .processing_jobs import (
     PROCESSING_RECOVERY_INTERVAL_SECONDS,
+    ProcessingJobConflict,
     create_processing_job,
+    create_retry_processing_job,
     dispatch_job,
     execute_processing_job,
     recover_processing_jobs,
 )
 from .retrieval import retriever
 from .state import state
+from .storage import (
+    InvalidSourceKeyError,
+    StorageError,
+    remove_source,
+    save_source,
+    source_exists,
+)
 from .workflow import run_workflow
+from .workflow_runs import (
+    recover_stale_workflows,
+    record_workflow_failure,
+    workflow_heartbeat,
+)
 
 logger = logging.getLogger("insuregraph.api")
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_REQUEST_MB * 1024 * 1024
+
+
+class UploadRequestTooLarge(Exception):
+    pass
+
+
+class UploadRequestSizeLimitMiddleware:
+    def __init__(self, app, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or scope["path"] != "/api/documents/upload"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        content_length = headers.get(b"content-length")
+        if content_length is not None:
+            try:
+                declared_size = int(content_length)
+            except ValueError:
+                await self._send_error(send, 400, "invalid_content_length", "Invalid request size.")
+                return
+            if declared_size < 0:
+                await self._send_error(send, 400, "invalid_content_length", "Invalid request size.")
+                return
+            if declared_size > self.max_bytes:
+                await self._send_error(send, 413, "upload_request_too_large", "Upload request exceeds the configured limit.")
+                return
+
+        received_size = 0
+
+        async def limited_receive():
+            nonlocal received_size
+            message = await receive()
+            if message["type"] == "http.request":
+                received_size += len(message.get("body", b""))
+                if received_size > self.max_bytes:
+                    raise UploadRequestTooLarge()
+            return message
+
+        try:
+            await self.app(scope, limited_receive, send)
+        except UploadRequestTooLarge:
+            await self._send_error(send, 413, "upload_request_too_large", "Upload request exceeds the configured limit.")
+
+    @staticmethod
+    async def _send_error(send, status_code: int, code: str, message: str):
+        body = (
+            '{"detail":{"code":"' + code + '","message":"' + message + '"}}'
+        ).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
 
 
 @asynccontextmanager
@@ -62,19 +149,23 @@ async def lifespan(application: FastAPI):
     with SessionLocal() as db:
         restore_graph(db)
     application.state.rate_buckets = {}
-    recovery_task = None
     if CELERY_ENABLED:
         await asyncio.to_thread(recover_processing_jobs)
+    await asyncio.to_thread(recover_document_deletions)
+    await asyncio.to_thread(recover_stale_workflows)
 
-        async def recovery_loop():
-            while True:
-                await asyncio.sleep(PROCESSING_RECOVERY_INTERVAL_SECONDS)
-                try:
+    async def recovery_loop():
+        while True:
+            await asyncio.sleep(PROCESSING_RECOVERY_INTERVAL_SECONDS)
+            try:
+                if CELERY_ENABLED:
                     await asyncio.to_thread(recover_processing_jobs)
-                except Exception:
-                    logger.exception("Periodic processing-job recovery failed.")
+                await asyncio.to_thread(recover_document_deletions)
+                await asyncio.to_thread(recover_stale_workflows)
+            except Exception as exc:
+                logger.error("Periodic recovery failed (%s).", type(exc).__name__)
 
-        recovery_task = asyncio.create_task(recovery_loop())
+    recovery_task = asyncio.create_task(recovery_loop())
     try:
         yield
     finally:
@@ -91,6 +182,10 @@ app = FastAPI(
     version="2.0.0",
     description="Document intelligence, retrieval, knowledge graph, and evaluation API.",
     lifespan=lifespan,
+)
+app.add_middleware(
+    UploadRequestSizeLimitMiddleware,
+    max_bytes=MAX_UPLOAD_REQUEST_BYTES,
 )
 app.add_middleware(
     CORSMiddleware,
@@ -154,34 +249,15 @@ def _get_document(db: Session, document_id: str, user: User | None) -> Document:
     return document
 
 
-def _save_source(document_id: str, data: bytes) -> Path:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile(
-        mode="wb", prefix=f"{document_id}-", suffix=".upload", dir=DATA_DIR, delete=False
-    )
+def _restore_graph_after_rollback(db: Session, document_id: str) -> None:
     try:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-        path = Path(handle.name)
-    finally:
-        handle.close()
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return path.resolve()
-
-
-def _remove_source(path_string: str | None) -> None:
-    if not path_string:
-        return
-    path = Path(path_string).resolve()
-    root = DATA_DIR.resolve()
-    if path == root or root not in path.parents:
-        logger.error("Refusing to delete document source outside configured data directory.")
-        return
-    path.unlink(missing_ok=True)
+        restore_graph(db)
+    except Exception as exc:
+        logger.error(
+            "Could not restore the in-memory graph after deletion rollback for %s (%s).",
+            document_id,
+            type(exc).__name__,
+        )
 
 
 def _document_graph(db: Session, user: User | None) -> nx.Graph:
@@ -287,7 +363,7 @@ async def upload_documents(
                 raise ExtractionError("FILE_TOO_LARGE", f"File exceeds the {MAX_UPLOAD_MB} MB upload limit.", "Split or compress the file and upload it again.")
             if not data:
                 raise ExtractionError("EMPTY_FILE", "The uploaded file is empty.", "Upload a file with content.")
-            source_path = _save_source(document_id, data)
+            source_path = save_source(document_id, data)
             document.size = len(data)
             document.source_path = str(source_path)
             is_async = CELERY_ENABLED and not password and len(data) >= ASYNC_PROCESSING_THRESHOLD_MB * 1024 * 1024
@@ -329,7 +405,15 @@ async def upload_documents(
                     "suggested_action": "Check the configured data directory and background queue, then retry.",
                 }
                 db.commit()
-            _remove_source(str(source_path) if source_path else None)
+            if source_path:
+                try:
+                    remove_source(str(source_path))
+                except (InvalidSourceKeyError, StorageError) as cleanup_error:
+                    logger.error(
+                        "Could not clean up source for failed upload %s (%s).",
+                        document_id,
+                        type(cleanup_error).__name__,
+                    )
             logger.warning("Document upload failed (%s).", type(exc).__name__)
             results.append(document_to_dict(document) if document else {"id": document_id, "status": "FAILED"})
         finally:
@@ -394,41 +478,78 @@ def retry_document(
     document = _get_document(db, document_id, user)
     if document.status not in {"FAILED", "QUEUED"}:
         raise HTTPException(status_code=409, detail="Only failed or queued documents can be retried.")
-    path = Path(document.source_path).resolve() if document.source_path else None
-    if path is None or not path.is_file() or DATA_DIR.resolve() not in path.parents:
+    if not document.source_path:
         raise HTTPException(status_code=410, detail="The retained source file is unavailable; upload the document again.")
-    if document.status == "QUEUED" and document.task_id:
-        job = db.get(ProcessingJob, document.task_id)
-        if job is not None and job.status in {"PENDING", "QUEUED", "PROCESSING"}:
-            if not password:
-                dispatch_job(job.id)
-                return document_to_dict(document)
-            if job.status == "PROCESSING":
-                raise HTTPException(status_code=409, detail="A worker is already processing this document.")
-            superseded = db.execute(
-                update(ProcessingJob)
-                .where(
-                    ProcessingJob.id == job.id,
-                    ProcessingJob.status.in_(("PENDING", "QUEUED")),
-                )
-                .values(
-                    status="FAILED",
-                    dispatching_until=None,
-                    last_error={
-                        "error_code": "MANUAL_RETRY",
-                        "error_type": "SupersededJob",
-                        "error_message": "This queued job was superseded by a password-protected retry.",
-                    },
-                )
-            ).rowcount
-            if superseded != 1:
-                db.rollback()
-                raise HTTPException(status_code=409, detail="A worker claimed the job; retry after it finishes.")
-    job = create_processing_job(db, document)
+    try:
+        retained_source_exists = source_exists(document.source_path)
+    except InvalidSourceKeyError as exc:
+        logger.error("Stored source key failed validation for document %s.", document.id)
+        raise HTTPException(status_code=500, detail="The retained document source location is invalid.") from exc
+    except StorageError as exc:
+        logger.warning(
+            "Could not check retained source for document %s (%s).",
+            document.id,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=503, detail="Document storage is temporarily unavailable.") from exc
+    if not retained_source_exists:
+        raise HTTPException(status_code=410, detail="The retained source file is unavailable; upload the document again.")
+    active_job = db.scalar(
+        select(ProcessingJob)
+        .where(
+            ProcessingJob.document_id == document.id,
+            ProcessingJob.status.in_(("PENDING", "QUEUED", "PROCESSING")),
+        )
+        .limit(1)
+    )
+    if active_job is not None:
+        if (
+            document.status == "QUEUED"
+            and active_job.id == document.task_id
+            and not password
+        ):
+            db.rollback()
+            dispatch_job(active_job.id)
+            return document_to_dict(document)
+        if (
+            document.status != "QUEUED"
+            or active_job.id != document.task_id
+            or active_job.status == "PROCESSING"
+        ):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="A processing job is already active for this document.")
+        superseded = db.execute(
+            update(ProcessingJob)
+            .where(
+                ProcessingJob.id == active_job.id,
+                ProcessingJob.status.in_(("PENDING", "QUEUED")),
+            )
+            .values(
+                status="FAILED",
+                dispatching_until=None,
+                last_error={
+                    "error_code": "MANUAL_RETRY",
+                    "error_type": "SupersededJob",
+                    "error_message": "This queued job was superseded by a password-protected retry.",
+                },
+            )
+        ).rowcount
+        if superseded != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="A worker claimed the job; retry after it finishes.")
+    try:
+        job = create_retry_processing_job(db, document)
+    except ProcessingJobConflict as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A processing job is already active for this document.") from exc
     is_async = CELERY_ENABLED and not password
     if is_async:
         document.status = "QUEUED"
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A processing job is already active for this document.") from exc
     if is_async:
         dispatch_job(job.id)
         return document_to_dict(document)
@@ -439,16 +560,74 @@ def retry_document(
 
 @app.delete("/api/documents/{document_id}")
 def delete_document(document_id: str, user: User | None = Depends(current_user), db: Session = Depends(get_db)):
-    document = _get_document(db, document_id, user)
-    source_path = document.source_path
-    vectors_deleted = retriever.delete_document(document_id)
-    remove_document_graph(db, document_id)
-    db.delete(document)
-    db.commit()
-    state.documents.pop(document_id, None)
-    state.chunks[:] = [chunk for chunk in state.chunks if chunk.get("document_id") != document_id]
-    _remove_source(source_path)
-    return {"deleted": document_id, "vectors_deleted": vectors_deleted}
+    try:
+        document = _get_document(db, document_id, user)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        deletion_query = select(DocumentDeletion).where(
+            DocumentDeletion.document_id == document_id
+        )
+        if AUTH_ENABLED:
+            deletion_query = deletion_query.where(
+                DocumentDeletion.owner_id == (user.id if user else None)
+            )
+        deletion = db.scalar(deletion_query)
+        if deletion is None:
+            raise
+        cleanup = process_document_deletion(document_id, force=True)
+        if cleanup["status"] == "COMPLETED":
+            return {"deleted": document_id, "vectors_deleted": True}
+        return JSONResponse(
+            status_code=202,
+            content={"deleted": document_id, "cleanup_status": cleanup["status"]},
+        )
+
+    try:
+        begin_document_deletion(db, document)
+        db.commit()
+    except DocumentDeletionConflict as exc:
+        db.rollback()
+        _restore_graph_after_rollback(db, document_id)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        _restore_graph_after_rollback(db, document_id)
+        existing = db.get(DocumentDeletion, document_id)
+        if existing is not None and (
+            not AUTH_ENABLED or existing.owner_id == (user.id if user else None)
+        ):
+            cleanup = process_document_deletion(document_id, force=True)
+            if cleanup["status"] == "COMPLETED":
+                return {"deleted": document_id, "vectors_deleted": True}
+            return JSONResponse(
+                status_code=202,
+                content={"deleted": document_id, "cleanup_status": cleanup["status"]},
+            )
+        raise HTTPException(
+            status_code=503,
+            detail="The document deletion request could not be recorded.",
+        ) from exc
+    except Exception as exc:
+        db.rollback()
+        _restore_graph_after_rollback(db, document_id)
+        logger.error(
+            "Could not persist document deletion request for %s (%s).",
+            document_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="The document deletion request could not be recorded.",
+        ) from exc
+
+    cleanup = process_document_deletion(document_id)
+    if cleanup["status"] == "COMPLETED":
+        return {"deleted": document_id, "vectors_deleted": True}
+    return JSONResponse(
+        status_code=202,
+        content={"deleted": document_id, "cleanup_status": cleanup["status"]},
+    )
 
 
 @app.post("/api/chat")
@@ -731,28 +910,54 @@ def judge(req: ChatRequest, user: User | None = Depends(current_user), db: Sessi
 
 @app.post("/api/workflow/run")
 def workflow(req: WorkflowRequest, user: User | None = Depends(current_user), db: Session = Depends(get_db)):
-    run = WorkflowRun(id=str(uuid4()), owner_id=user.id if user else None, question=req.question, status="PROCESSING")
+    run = WorkflowRun(
+        id=str(uuid4()),
+        owner_id=user.id if user else None,
+        question=req.question,
+        status="PROCESSING",
+        heartbeat_at=utc_now(),
+    )
     db.add(run)
     db.commit()
     try:
-        chunks = chunks_for_owner(db, user.id if user else None)
-        result = run_workflow(
-            req.question,
-            req.top_k,
-            chunks=chunks,
-            owner_id=user.id if user else None,
-            min_score=req.min_score,
-        )
-        run.status = "COMPLETED"
-        run.trace = result["trace"]
-        run.result = result
-        db.commit()
+        with workflow_heartbeat(run.id):
+            chunks = chunks_for_owner(db, user.id if user else None)
+            result = run_workflow(
+                req.question,
+                req.top_k,
+                chunks=chunks,
+                owner_id=user.id if user else None,
+                min_score=req.min_score,
+            )
+            completed = db.execute(
+                update(WorkflowRun)
+                .where(
+                    WorkflowRun.id == run.id,
+                    WorkflowRun.status == "PROCESSING",
+                )
+                .values(
+                    status="COMPLETED",
+                    trace=result["trace"],
+                    result=result,
+                    heartbeat_at=utc_now(),
+                )
+                .execution_options(synchronize_session=False)
+            ).rowcount
+            if completed != 1:
+                raise RuntimeError("Workflow run was no longer active at completion.")
+            db.commit()
         return result | {"id": run.id}
-    except ProviderError as exc:
-        run.status = "FAILED"
-        run.error = exc.code
-        db.commit()
-        raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)})
+    except Exception as exc:
+        record_workflow_failure(run.id, exc)
+        if isinstance(exc, ProviderError):
+            raise HTTPException(
+                status_code=503,
+                detail={"code": exc.code, "message": "Workflow provider request failed."},
+            ) from exc
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "workflow_failed", "message": "Workflow execution failed."},
+        ) from exc
 
 
 @app.get("/api/workflow/history")
@@ -762,6 +967,7 @@ def workflow_history(user: User | None = Depends(current_user), db: Session = De
         statement = statement.where(WorkflowRun.owner_id == (user.id if user else None))
     return [
         {"id": item.id, "question": item.question, "status": item.status, "trace": item.trace,
-         "result": item.result, "error": item.error, "created_at": item.created_at}
+         "result": item.result, "error": item.error, "error_code": item.error_code,
+         "error_type": item.error_type, "created_at": item.created_at}
         for item in db.scalars(statement).all()
     ]

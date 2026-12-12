@@ -1,10 +1,153 @@
 # Production deployment on Oracle Cloud
 
-This deployment targets one Oracle Cloud Linux VM, with Cloudflare Pages hosting
-the React/Vite frontend. It is intended for a small portfolio demonstration,
-not as evidence of production readiness or high availability. The existing
-`docker-compose.yml` remains the local development setup; use
-`docker-compose.production.yml` for this layout.
+The Oracle VM/Docker Compose procedure below is retained as a separate
+self-hosted option. The planned cloud deployment is described in
+**Render + Supabase + Aiven + Vercel** below. Neither path is evidence of
+production readiness or high availability. The existing `docker-compose.yml`
+remains the local development setup.
+
+## Render + Supabase + Aiven + Vercel
+
+This layout uses a Render Web Service for the API, a Render Background Worker
+for Celery, Supabase PostgreSQL and a **private** Supabase Storage bucket, Aiven
+Valkey, and Vercel for the Vite frontend. Create/configure these services
+manually; no cloud resources or deployment credentials are stored in the repo.
+Render background workers require a paid plan; verify current pricing and
+availability before choosing a service plan.
+
+### Render API and worker
+
+Create two Render services from this repository:
+
+| Service | Type | Root directory | Dockerfile | Health/command |
+|---|---|---|---|---|
+| API | Web Service, Docker | `backend` | `Dockerfile.api` | Health path `/api/health`; image default Uvicorn command |
+| Worker | Background Worker, Docker | `backend` | `Dockerfile.worker` | Image default Celery worker command |
+
+Both images use Python 3.12 and install `backend/requirements.txt`. Keep one API
+instance initially: rate limits and selected runtime state are process-local,
+not shared across Render instances. Keep Celery enabled on both services and
+configure the same environment variables on the API and worker, preferably
+through one Render Environment Group. Do not add a local filesystem mount for
+cloud documents; both processes read/write Supabase Storage using object keys.
+
+Create one Render Environment Group and link it to both the API and Worker.
+Upload the Supabase PostgreSQL CA certificate to that group as a Secret File
+named `prod-ca-2021.crt`. Render exposes it to each Docker service at
+`/etc/secrets/prod-ca-2021.crt`; the Docker images add the existing application
+user (UID/GID 10001) to supplementary group 1000 so it can read the mounted
+file. Keep the certificate out of the Docker build instructions and image.
+
+Set these variables on **both** Render services; enter secret values only in
+Render's secret environment-variable UI:
+
+The placeholder-only variable reference is
+[`deploy/render.env.example`](deploy/render.env.example). Use the existing
+`backend/.env` as the private source for the configured credentials when
+entering Render's environment settings; never upload or copy that file into
+the repository. Preserve its `postgresql+psycopg://` and `rediss://` URL
+formats, URL-encoding reserved characters in credentials. The example's
+PostgreSQL connection uses libpq's `PGSSLMODE=verify-full` and
+`PGSSLROOTCERT` settings, which Psycopg 3 honors without rewriting the existing
+database URL. Provide the Supabase CA certificate as a readable file at the
+configured Secret File path (`/etc/secrets/prod-ca-2021.crt`). If the URL
+contains an `sslmode` parameter, it takes precedence over `PGSSLMODE` and must
+also be `verify-full`.
+
+```dotenv
+APP_ENV=production
+DATABASE_URL=postgresql+psycopg://<user>:<url-encoded-password>@<supabase-host>:<port>/<database>
+DATABASE_AUTO_CREATE=false
+PGSSLMODE=verify-full
+PGSSLROOTCERT=/etc/secrets/prod-ca-2021.crt
+REDIS_URL=rediss://<user>:<url-encoded-password>@<aiven-valkey-host>:<port>
+CELERY_ENABLED=true
+
+AUTH_ENABLED=true
+JWT_SECRET=<random-secret-at-least-32-characters>
+JWT_EXPIRE_MINUTES=60
+CORS_ORIGINS=https://<your-production-vercel-origin>
+
+AI_PROVIDER=gemini
+GEMINI_API_KEY=<server-side-gemini-key>
+GEMINI_MODEL=gemini-3.5-flash-lite
+GEMINI_TIMEOUT_SECONDS=30
+GEMINI_MAX_RETRIES=2
+
+STORAGE_BACKEND=supabase
+SUPABASE_URL=https://<project-ref>.supabase.co
+SUPABASE_STORAGE_BUCKET=<private-bucket-name>
+SUPABASE_SERVICE_ROLE_KEY=<server-side-service-role-key>
+DATA_DIR=/tmp/insuregraph
+
+MAX_UPLOAD_MB=25
+MAX_UPLOAD_FILES=10
+MAX_UPLOAD_REQUEST_MB=32
+RATE_LIMIT_PER_MINUTE=120
+PROCESSING_LEASE_SECONDS=60
+PROCESSING_RECOVERY_INTERVAL_SECONDS=5
+```
+
+Use the Supabase-provided PostgreSQL URI and keep `postgresql+psycopg://` (the
+backend normalizes `postgres://` and `postgresql://` to psycopg 3). If using a
+Supabase pooler, choose a connection mode compatible with both SQLAlchemy and
+Alembic, then validate it against a non-production database first. Do not run
+`alembic upgrade head` from API or worker startup. Run it once per release from
+a controlled Render one-off command/shell with the same `DATABASE_URL`:
+
+```sh
+python -m alembic upgrade head
+```
+
+Keep the Supabase bucket private. The service-role key bypasses bucket RLS and
+must exist only in the API and worker backend environment, never in Vercel
+variables, frontend code, browser storage, logs, or API responses. The backend
+uses `supabase://` object keys, checks document ownership before serving or
+deleting, and does not return private object URLs. Restrict key access in
+Render, rotate any key that was exposed, and consider a narrower storage
+credential if Supabase supports the required permissions for this workload.
+If any database or storage credential was ever placed in a tracked example,
+rotate it at the provider before deployment; removing it from the current file
+does not remove it from Git history.
+
+Aiven must provide a TLS Valkey URL (`rediss://`). The Celery broker and result
+backend use certificate verification (`CERT_REQUIRED`) for `rediss://`;
+non-TLS `redis://` development endpoints do not receive TLS-only connection
+options. Check connectivity from both Render services after configuring the
+environment. Never switch certificate verification off to work around a
+certificate-chain issue.
+
+### Vercel frontend
+
+Import the same repository into Vercel and set:
+
+- Root directory: `frontend`
+- Framework preset: Vite
+- Build command: `npm run build`
+- Output directory: `dist`
+- Production environment variable: `VITE_API_URL=https://<render-api-origin>`
+
+`VITE_API_URL` is public and must contain only the API origin; the app adds
+`/api`. Set backend `CORS_ORIGINS` to the exact production Vercel origin. Do
+not allow `*` or preview domains unless they are deliberately approved.
+
+### Cloud deployment checks and limits
+
+Before switching production traffic, apply migrations to a dedicated test
+database, run storage tests, upload/queue/retry/delete a synthetic document,
+confirm Celery can reach both Aiven broker and result backend, and verify that
+the Render worker can access the exact Supabase object created by the API.
+Then run the migration once against the intended database only after reviewing
+the migration plan and confirming backups. The current repository does not
+include a Render/Vercel live deployment test.
+
+The application still has process-local rate limiting/runtime state; use one
+API instance until shared/distributed state and abuse controls are implemented.
+Uploaded document bytes are held by a Supabase service-role backend, but the
+application does not add its own encryption layer, retention policy, or
+malware-scanning service. Establish Supabase backups/retention, account
+registration controls, monitoring, and recovery procedures before storing
+sensitive data.
 
 ## Architecture and persistent data
 
@@ -119,10 +262,13 @@ successful model answer; any local evidence-only fallback is labeled as such.
 ## Upload bounds and storage
 
 The API rejects more than `MAX_UPLOAD_FILES` files per request and enforces
-`MAX_UPLOAD_MB` per file. Caddy limits the total multipart request body with
-`UPLOAD_REQUEST_MAX_SIZE` (32 MB by default); keep this larger than the largest
-allowed file plus multipart overhead. Raise all relevant limits deliberately
-and account for memory and disk usage under concurrent uploads.
+`MAX_UPLOAD_MB` per file. An ASGI request-body limit enforces
+`MAX_UPLOAD_REQUEST_MB` (32 MB by default) even when the request uses chunked
+transfer encoding. Caddy separately limits the total multipart request body
+with `UPLOAD_REQUEST_MAX_SIZE`; keep it aligned with the application limit and
+larger than the largest individual file plus multipart overhead. Raise all
+relevant limits deliberately and account for temporary-disk usage under
+concurrent uploads.
 
 Both API and worker must see the same persistent directory at the exact same
 container path (`/data/uploads`). The API writes original files there; the
@@ -219,6 +365,8 @@ approval. Rate limits are process-local, and uploaded files are not encrypted
 by the application. Before accepting untrusted users or sensitive documents,
 add an account-registration policy, shared abuse controls, retention and
 deletion procedures, monitoring/alerting, and encrypted backup/restore
-operations. Uvicorn trusts forwarded headers from peers on the internal Docker
-network; keep the API unpublished and do not attach untrusted containers to
-that network.
+operations. Uvicorn only trusts forwarded headers from loopback by default;
+the API rate limiter therefore sees the immediate proxy address in these
+deployments, not a verified end-user IP. Do not change the trusted-proxy
+setting to `*` on a publicly reachable API. Use a provider-documented trusted
+proxy range and a shared rate limiter before relying on client-IP quotas.
