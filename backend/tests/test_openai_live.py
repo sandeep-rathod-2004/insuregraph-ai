@@ -37,7 +37,7 @@ def test_live_rag_generation_and_source_citation(live_openai):
             "score": 1.0,
         }],
     )
-    assert mode == "openai_verbatim_evidence"
+    assert mode == "openai_cited_answer"
     assert "[S1]" in answer
     assert "75,000" in answer or "75000" in answer
 

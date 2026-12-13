@@ -13,7 +13,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from redis import Redis
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -26,7 +26,7 @@ from .config import (
 )
 from .database import SessionLocal, get_db, initialize_database
 from .db_models import (
-    ChatMessage, Document, DocumentChunk, DocumentDeletion, EvaluationRun,
+    ChatConversation, ChatMessage, Document, DocumentChunk, DocumentDeletion, EvaluationRun,
     GoldenExample, GraphNode, HumanEvaluation, ProcessingJob, User, WorkflowRun,
     utc_now,
 )
@@ -42,8 +42,9 @@ from .ingestion import ExtractionError
 from .knowledge_graph import add_document_graph, shortest_path, traverse
 from .llm import generate_answer, generate_structured_extract, judge_answer
 from .models import (
-    ChatRequest, EvaluationRequest, GoldenExampleInput, GraphQuery,
-    HumanEvaluationRequest, LoginRequest, RegisterRequest, WorkflowRequest,
+    ChatConversationCreate, ChatConversationRename, ChatRequest, EvaluationRequest,
+    GoldenExampleInput, GraphQuery, HumanEvaluationRequest, LoginRequest,
+    RegisterRequest, WorkflowRequest,
 )
 from .providers import ProviderError, provider
 from .processing_jobs import (
@@ -239,6 +240,40 @@ def _owner_filter(statement, user: User | None):
     if AUTH_ENABLED:
         return statement.where(Document.owner_id == user.id if user else Document.owner_id.is_(None))
     return statement
+
+
+def _chat_conversation_filter(statement, user: User | None):
+    if not AUTH_ENABLED:
+        return statement
+    return statement.where(
+        ChatConversation.owner_id == user.id if user else ChatConversation.owner_id.is_(None)
+    )
+
+
+def _conversation_owner_id(user: User | None) -> str | None:
+    if AUTH_ENABLED and user is None:
+        raise HTTPException(status_code=401, detail="A valid bearer token is required.")
+    return user.id if user else None
+
+
+def _get_chat_conversation(
+    db: Session,
+    conversation_id: str,
+    user: User | None,
+) -> ChatConversation:
+    statement = _chat_conversation_filter(
+        select(ChatConversation).where(ChatConversation.id == conversation_id),
+        user,
+    )
+    conversation = db.scalar(statement)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return conversation
+
+
+def _conversation_title(question: str) -> str:
+    normalized = " ".join(question.split())
+    return normalized[:117] + "..." if len(normalized) > 120 else normalized or "New chat"
 
 
 def _get_document(db: Session, document_id: str, user: User | None) -> Document:
@@ -678,8 +713,147 @@ def delete_document(document_id: str, user: User | None = Depends(current_user),
     )
 
 
+@app.get("/api/chat/conversations")
+def list_chat_conversations(
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    statement = _chat_conversation_filter(
+        select(ChatConversation).order_by(
+            ChatConversation.updated_at.desc(),
+            ChatConversation.created_at.desc(),
+        ),
+        user,
+    )
+    conversations = db.scalars(statement).all()
+    ids = [conversation.id for conversation in conversations]
+    counts = {}
+    if ids:
+        counts = dict(db.execute(
+            select(ChatMessage.conversation_id, func.count(ChatMessage.id))
+            .join(ChatConversation, ChatMessage.conversation_id == ChatConversation.id)
+            .where(
+                ChatConversation.id.in_(ids),
+                ChatMessage.owner_id == ChatConversation.owner_id,
+            )
+            .group_by(ChatMessage.conversation_id)
+        ).all())
+    return [
+        {
+            "id": conversation.id,
+            "title": conversation.title,
+            "created_at": conversation.created_at,
+            "updated_at": conversation.updated_at,
+            "message_count": counts.get(conversation.id, 0),
+        }
+        for conversation in conversations
+    ]
+
+
+@app.post("/api/chat/conversations", status_code=201)
+def create_chat_conversation(
+    payload: ChatConversationCreate,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    owner_id = _conversation_owner_id(user)
+    conversation = ChatConversation(
+        id=str(uuid4()),
+        owner_id=owner_id,
+        title=payload.title,
+    )
+    db.add(conversation)
+    db.commit()
+    db.refresh(conversation)
+    return {
+        "id": conversation.id,
+        "title": conversation.title,
+        "created_at": conversation.created_at,
+        "updated_at": conversation.updated_at,
+        "message_count": 0,
+    }
+
+
+@app.get("/api/chat/conversations/{conversation_id}/messages")
+def get_chat_conversation_messages(
+    conversation_id: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    conversation = _get_chat_conversation(db, conversation_id, user)
+    turns = db.scalars(
+        select(ChatMessage)
+        .where(
+            ChatMessage.conversation_id == conversation_id,
+            ChatMessage.owner_id == conversation.owner_id,
+        )
+        .order_by(ChatMessage.created_at, ChatMessage.id)
+    ).all()
+    messages = []
+    for turn in turns:
+        messages.extend([
+            {
+                "id": f"{turn.id}:user",
+                "turn_id": turn.id,
+                "role": "user",
+                "content": turn.question,
+                "created_at": turn.created_at,
+            },
+            {
+                "id": f"{turn.id}:assistant",
+                "turn_id": turn.id,
+                "role": "assistant",
+                "content": turn.answer,
+                "generation_mode": turn.generation_mode,
+                "sources": turn.sources,
+                "created_at": turn.created_at,
+            },
+        ])
+    return messages
+
+
+@app.patch("/api/chat/conversations/{conversation_id}")
+def rename_chat_conversation(
+    conversation_id: str,
+    payload: ChatConversationRename,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    conversation = _get_chat_conversation(db, conversation_id, user)
+    conversation.title = payload.title
+    conversation.updated_at = utc_now()
+    db.commit()
+    return {"id": conversation.id, "title": conversation.title, "updated_at": conversation.updated_at}
+
+
+@app.delete("/api/chat/conversations/{conversation_id}")
+def delete_chat_conversation(
+    conversation_id: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    conversation = _get_chat_conversation(db, conversation_id, user)
+    db.execute(delete(ChatMessage).where(ChatMessage.conversation_id == conversation_id))
+    db.delete(conversation)
+    db.commit()
+    return {"deleted": conversation_id}
+
+
 @app.post("/api/chat")
 def chat(req: ChatRequest, user: User | None = Depends(current_user), db: Session = Depends(get_db)):
+    owner_id = _conversation_owner_id(user)
+    conversation = (
+        _get_chat_conversation(db, req.conversation_id, user)
+        if req.conversation_id
+        else ChatConversation(
+            id=str(uuid4()),
+            owner_id=owner_id,
+            title=_conversation_title(req.question),
+        )
+    )
+    if not req.conversation_id:
+        db.add(conversation)
+        db.flush()
     chunks = chunks_for_owner(db, user.id if user else None, req.document_ids)
     chunks = retriever.search(
         req.question, req.top_k, chunks=chunks, document_ids=req.document_ids,
@@ -692,8 +866,10 @@ def chat(req: ChatRequest, user: User | None = Depends(current_user), db: Sessio
             answer_chunks,
             req.min_score,
             req.max_context_chars,
+            require_provider=True,
         )
     except ProviderError as exc:
+        db.rollback()
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)})
     sources = [
         {
@@ -709,15 +885,29 @@ def chat(req: ChatRequest, user: User | None = Depends(current_user), db: Sessio
     ]
     message = ChatMessage(
         id=str(uuid4()),
-        owner_id=user.id if user else None,
+        owner_id=conversation.owner_id,
+        conversation_id=conversation.id,
         question=req.question,
         answer=answer,
         generation_mode=mode,
         sources=sources,
     )
+    if not db.scalar(
+        select(func.count(ChatMessage.id)).where(ChatMessage.conversation_id == conversation.id)
+    ):
+        conversation.title = _conversation_title(req.question)
+    conversation.updated_at = utc_now()
     db.add(message)
     db.commit()
-    return {"id": message.id, "answer": answer, "generation_mode": mode, "sources": sources}
+    return {
+        "id": message.id,
+        "answer": answer,
+        "generation_mode": mode,
+        "sources": sources,
+        "conversation_id": conversation.id,
+        "conversation_title": conversation.title,
+        "conversation_updated_at": conversation.updated_at,
+    }
 
 
 @app.get("/api/chat/history")
@@ -726,7 +916,7 @@ def chat_history(user: User | None = Depends(current_user), db: Session = Depend
     if AUTH_ENABLED:
         statement = statement.where(ChatMessage.owner_id == (user.id if user else None))
     return [
-        {"id": item.id, "question": item.question, "answer": item.answer, "generation_mode": item.generation_mode, "sources": item.sources, "created_at": item.created_at}
+        {"id": item.id, "conversation_id": item.conversation_id, "question": item.question, "answer": item.answer, "generation_mode": item.generation_mode, "sources": item.sources, "created_at": item.created_at}
         for item in db.scalars(statement).all()
     ]
 

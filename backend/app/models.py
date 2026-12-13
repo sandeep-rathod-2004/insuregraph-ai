@@ -43,8 +43,34 @@ class ChatRequest(BaseModel):
     question: str = Field(min_length=2)
     top_k: int = Field(default=5, ge=1, le=20)
     document_ids: list[str] | None = None
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=36)
     min_score: float = Field(default=0.0, ge=0.0, le=1.0)
     max_context_chars: int | None = Field(default=None, ge=500, le=50000)
+
+
+class ChatConversationCreate(BaseModel):
+    title: str = Field(default="New chat", min_length=1, max_length=120)
+
+    @field_validator("title")
+    @classmethod
+    def normalize_title(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("A conversation title is required.")
+        return normalized
+
+
+class ChatConversationRename(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+    @field_validator("title")
+    @classmethod
+    def normalize_title(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("A conversation title is required.")
+        return normalized
+
 
 class GraphQuery(BaseModel):
     entity: str = Field(min_length=1, max_length=512)

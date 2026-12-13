@@ -485,4 +485,100 @@ describe("InsureGraph workspace", () => {
     expect(sessionStorage.getItem("insuregraph.access_token")).toBeNull();
     expect(screen.queryByRole("navigation")).toBeNull();
   });
+
+  it("loads persistent conversations, creates a new chat, and renders generated Markdown answers", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/chat/conversations") && init?.method === "POST") {
+        return response({
+          id: "new-conversation",
+          title: "New chat",
+          created_at: "2025-01-02T00:00:00Z",
+          updated_at: "2025-01-02T00:00:00Z",
+          message_count: 0
+        });
+      }
+      if (url.endsWith("/api/chat/conversations")) return response([{
+        id: "saved-conversation",
+        title: "Where is my claim?",
+        created_at: "2025-01-01T00:00:00Z",
+        updated_at: "2025-01-01T00:00:00Z",
+        message_count: 1
+      }]);
+      if (url.endsWith("/api/chat/conversations/saved-conversation/messages")) return response([
+        { id: "old-user", role: "user", content: "Where is my claim?" },
+        { id: "old-assistant", role: "assistant", content: "The claim is active." }
+      ]);
+      if (url.endsWith("/api/chat/conversations/new-conversation/messages")) return response([]);
+      if (url.endsWith("/api/chat") && init?.method === "POST") return response({
+        id: "turn-1",
+        answer: "## Verified answer\n\nThe claim is active.",
+        generation_mode: "gemini_cited_answer",
+        sources: [{ source_id: "S1", filename: "claim.pdf", text: "The claim is active.", score: 0.9 }],
+        conversation_id: "new-conversation",
+        conversation_title: "What is the claim status?",
+        conversation_updated_at: "2025-01-02T00:01:00Z"
+      });
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "AI Assistant" }));
+    expect((await screen.findAllByText("Where is my claim?")).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("The claim is active.")).length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "New Chat" }));
+    expect(await screen.findByRole("heading", { name: "New chat" })).toBeTruthy();
+    const composer = await screen.findByRole("textbox", { name: "Message InsureGraph AI" });
+    fireEvent.change(composer, { target: { value: "What is the claim status?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    await waitFor(() => expect(calls.some((call) => call.url.endsWith("/api/chat"))).toBe(true));
+    const chatCall = calls.find((call) => call.url.endsWith("/api/chat"));
+    expect(chatCall?.init?.headers).toBeTruthy();
+    expect(JSON.parse(String(chatCall?.init?.body))).toMatchObject({
+      conversation_id: "new-conversation",
+      question: "What is the claim status?"
+    });
+    expect(new Headers(chatCall?.init?.headers).get("Authorization")).toBe("Bearer test-session-token");
+    await waitFor(() => expect(screen.getByRole("log").textContent).toContain("Verified answer"));
+    expect(screen.getByText("Sources (1)")).toBeTruthy();
+  });
+
+  it("shows a queued upload as successful and pending, not failed", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/documents/upload") && init?.method === "POST") {
+        return response({ results: [{ id: "doc-queued", filename: "policy.pdf", status: "QUEUED", chunks: 0 }] });
+      }
+      if (url.endsWith("/api/documents")) return response([{
+        id: "doc-queued",
+        filename: "policy.pdf",
+        status: "QUEUED",
+        chunks: 0,
+        characters: 0,
+        entities: 0
+      }]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      return response({});
+    }));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Documents" }));
+    const input = document.querySelector('input[type="file"]');
+    if (!input) throw new Error("Upload input was not rendered.");
+    fireEvent.change(input, { target: { files: [new File(["policy"], "policy.pdf", { type: "application/pdf" })] } });
+    fireEvent.click(screen.getByRole("button", { name: "Upload and index" }));
+    expect(await screen.findByText("policy.pdf: uploaded and queued for processing.")).toBeTruthy();
+    expect(screen.getByText("QUEUED")).toBeTruthy();
+    expect(screen.queryByText(/processing failed/i)).toBeNull();
+  });
 });

@@ -113,28 +113,30 @@ def _format_context(
 
 
 def _has_supported_citations(answer: str, sources: dict[str, dict[str, Any]]) -> bool:
-    citation_prefix = re.compile(r"^((?:\[S\d+\]\s*)+)(.+)$", flags=re.DOTALL)
-    for line in answer.splitlines():
-        line = line.strip()
+    lines = answer.splitlines()
+    cited_content = False
+    in_code_block = False
+    citation_pattern = re.compile(r"\[(S\d+)\]")
+    table_separator = re.compile(r"^\|?[\s:|-]+\|?$")
+    for index, raw_line in enumerate(lines):
+        line = raw_line.strip()
         if not line:
             continue
-        match = citation_prefix.match(line)
-        if match is None:
+        if line.startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if in_code_block or re.match(r"^#{1,6}\s", line) or table_separator.fullmatch(line):
+            continue
+        if line.startswith("|") and index + 1 < len(lines) and table_separator.fullmatch(lines[index + 1].strip()):
+            continue
+
+        citation_ids = citation_pattern.findall(line)
+        if not citation_ids or any(citation_id not in sources for citation_id in citation_ids):
             return False
-        citation_ids = re.findall(r"\[(S\d+)\]", match.group(1))
-        statement = match.group(2).strip().strip("\"'`“”‘’ ")
-        if not statement or re.search(r"\[S\d+\]", statement):
+        if not _normalized(citation_pattern.sub("", line)):
             return False
-        normalized_statement = _normalized(statement)
-        if not normalized_statement:
-            return False
-        if not any(
-            citation_id in sources
-            and normalized_statement in _normalized(str(sources[citation_id].get("text", "")))
-            for citation_id in citation_ids
-        ):
-            return False
-    return bool(answer.strip())
+        cited_content = True
+    return cited_content and not in_code_block
 
 
 def generate_answer(
@@ -143,6 +145,7 @@ def generate_answer(
     min_score: float = 0.0,
     max_context_chars: int | None = None,
     use_provider: bool = True,
+    require_provider: bool = False,
 ) -> tuple[str, str]:
     eligible = []
     for chunk in contexts:
@@ -167,11 +170,19 @@ def generate_answer(
     if not use_provider:
         return local_answer(question, list(sources.values())), "local_extractive_provider_disabled"
     if not provider.configured:
+        if require_provider:
+            key_name = "GEMINI_API_KEY" if provider.name == "gemini" else "OPENAI_API_KEY"
+            raise ProviderNotConfigured(provider.name.title(), key_name)
         return local_answer(question, list(sources.values())), "local_extractive_provider_not_configured"
     response = provider.answer(question, context)
     if not _has_supported_citations(response, sources):
+        if require_provider:
+            raise ProviderError(
+                "ungrounded_provider_response",
+                f"{provider.name.title()} response did not contain valid citations to retrieved sources.",
+            )
         return local_answer(question, list(sources.values())), "local_extractive_grounding_fallback"
-    return response, f"{provider.name}_verbatim_evidence"
+    return response, f"{provider.name}_cited_answer"
 
 
 def local_answer(_question: str, contexts: list[dict[str, Any]]) -> str:

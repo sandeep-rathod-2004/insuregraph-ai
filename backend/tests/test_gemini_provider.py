@@ -346,7 +346,7 @@ def test_gemini_rag_still_validates_citations(monkeypatch):
 
     provider, calls = _fake_provider(
         monkeypatch,
-        _response("[S1] Claim CLM-501 is active."),
+        _response("The retrieved record shows that claim CLM-501 is currently active. [S1]"),
     )
     monkeypatch.setattr(llm_module, "provider", provider)
 
@@ -360,9 +360,10 @@ def test_gemini_rag_still_validates_citations(monkeypatch):
         }],
     )
 
-    assert mode == "gemini_verbatim_evidence"
-    assert answer == "[S1] Claim CLM-501 is active."
-    assert "verbatim text copied exactly" in calls[0]["config"].system_instruction
+    assert mode == "gemini_cited_answer"
+    assert answer == "The retrieved record shows that claim CLM-501 is currently active. [S1]"
+    assert "synthesize relevant facts" in calls[0]["config"].system_instruction
+    assert "verbatim excerpts" in calls[0]["config"].system_instruction
 
 
 def test_gemini_extraction_keeps_evidence_and_rejects_hallucinations(monkeypatch):

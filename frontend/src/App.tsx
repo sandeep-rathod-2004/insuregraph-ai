@@ -1,16 +1,37 @@
 import React, { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   Activity, AlertCircle, ArrowRight, BrainCircuit, CheckCircle2, ChevronRight,
   Database, FileText, FolderKanban, Network, RefreshCw, Search,
   Settings, ShieldCheck, Trash2, UploadCloud, Workflow, MessageSquare, History,
-  Copy, LogOut, Menu, X
+  LogOut, Menu, X
 } from "lucide-react";
 
 const API = (import.meta.env.VITE_API_URL || "http://localhost:8000") + "/api";
 const AUTH_EXPIRED_EVENT = "insuregraph:auth-expired";
 const ACCESS_TOKEN_KEY = "insuregraph.access_token";
+const SELECTED_CONVERSATION_KEY = "insuregraph.selected_conversation";
 type AuthMode = "login" | "register";
 type AuthState = "checking" | "unauthenticated" | "authenticated";
+type ChatConversation = {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+};
+type ChatConversationMessage = {
+  id: string;
+  turn_id?: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at?: string;
+  generation_mode?: string;
+  sources?: Array<{ source_id: string; filename: string; text: string; score?: number }>;
+  state?: "loading" | "error";
+  retryQuestion?: string;
+};
 
 async function api(path: string, options: RequestInit = {}) {
   const headers = new Headers(options.headers);
@@ -55,18 +76,40 @@ export default function App() {
   const initializationRequest = useRef<{ epoch: number; promise: Promise<boolean> } | null>(null);
   const dashboardRequest = useRef<{ epoch: number; promise: Promise<void> } | null>(null);
   const initializationStarted = useRef(false);
+  const selectedConversationIdRef = useRef<string | null>(
+    sessionStorage.getItem(SELECTED_CONVERSATION_KEY)
+  );
+  const conversationListRequest = useRef<{ epoch: number; promise: Promise<ChatConversation[]> } | null>(null);
+  const conversationMessagesRequest = useRef<{ key: string; promise: Promise<ChatConversationMessage[]> } | null>(null);
+  const conversationListSequence = useRef(0);
+  const conversationMessagesSequence = useRef(0);
+  const conversationListLoadedEpoch = useRef<number | null>(null);
+  const chatRequestSequence = useRef(0);
+  const createConversationInFlight = useRef(false);
   const [authMessage, setAuthMessage] = useState("");
   const [authMessageType, setAuthMessageType] = useState<"info" | "success" | "error">("info");
   const [authBusy, setAuthBusy] = useState(false);
   const [documents, setDocuments] = useState<any[]>([]);
   const [graph, setGraph] = useState<{nodes:any[];edges:any[]}>({ nodes: [], edges: [] });
   const [notice, setNotice] = useState("");
+  const [noticeType, setNoticeType] = useState<"success" | "info" | "error">("error");
   const [busy, setBusy] = useState(false);
+  const [chatBusy, setChatBusy] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
   const [question, setQuestion] = useState("");
-  const [answer, setAnswer] = useState<any>(null);
-  const [history, setHistory] = useState<any[]>([]);
+  const [chatDraft, setChatDraft] = useState("");
+  const [chatError, setChatError] = useState("");
+  const [conversations, setConversations] = useState<ChatConversation[]>([]);
+  const [conversationMessages, setConversationMessages] = useState<ChatConversationMessage[]>([]);
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(
+    () => sessionStorage.getItem(SELECTED_CONVERSATION_KEY)
+  );
+  const [conversationListLoading, setConversationListLoading] = useState(false);
+  const [conversationMessagesLoading, setConversationMessagesLoading] = useState(false);
+  const [newConversationBusy, setNewConversationBusy] = useState(false);
+  const [renamingConversationId, setRenamingConversationId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const [entity, setEntity] = useState("");
   const [graphResult, setGraphResult] = useState<any>(null);
   const [evalData, setEvalData] = useState<any>(null);
@@ -84,12 +127,38 @@ export default function App() {
     : "Set AI_PROVIDER=gemini, GEMINI_API_KEY and GEMINI_MODEL in backend/.env.";
   const [datasetText, setDatasetText] = useState('{\n  "dataset_id": "insurance-demo",\n  "version": "1.0.0",\n  "schema_version": 1,\n  "chunks": [],\n  "examples": [\n    {\n      "question": "Which claim appears in the source?",\n      "expected_answer": "",\n      "expected_keywords": ["CLM-12345"],\n      "expected_entities": ["CLM-12345"],\n      "expected_extracted_entities": [{"name": "CLM-12345", "type": "CLAIM"}],\n      "expected_relationships": [],\n      "relevant_document_ids": [],\n      "relevant_chunk_ids": [],\n      "extraction_text": "Claim CLM-12345 is active.",\n      "evaluate_extraction": true,\n      "top_k": 5,\n      "min_score": 0.0\n    }\n  ]\n}');
 
+  function showNotice(message: string, type: "success" | "info" | "error" = "error") {
+    setNotice(message);
+    setNoticeType(type);
+  }
+
+  function selectConversation(id: string | null) {
+    const changed = selectedConversationIdRef.current !== id;
+    selectedConversationIdRef.current = id;
+    setSelectedConversationId(id);
+    if (id) sessionStorage.setItem(SELECTED_CONVERSATION_KEY, id);
+    else sessionStorage.removeItem(SELECTED_CONVERSATION_KEY);
+    if (changed) {
+      conversationMessagesSequence.current += 1;
+      conversationMessagesRequest.current = null;
+      setConversationMessages([]);
+      setChatError("");
+      setConversationMessagesLoading(Boolean(id));
+    }
+  }
+
   function clearWorkspaceData() {
+    chatRequestSequence.current += 1;
     setDocuments([]);
     setGraph({ nodes: [], edges: [] });
     setEvaluationMetrics(null);
-    setHistory([]);
-    setAnswer(null);
+    setConversations([]);
+    setConversationMessages([]);
+    selectConversation(null);
+    setConversationListLoading(false);
+    setConversationMessagesLoading(false);
+    conversationListLoadedEpoch.current = null;
+    setChatError("");
     setGraphResult(null);
     setEvalData(null);
     setWorkflowData(null);
@@ -154,11 +223,16 @@ export default function App() {
         graphResult.status === "rejected" ? "the knowledge graph" : null,
         metricsResult.status === "rejected" ? "evaluation metrics" : null
       ].filter((failure): failure is string => failure !== null);
-      setNotice(failures.length
-        ? `Could not load ${failures.join(", ")}. Select Refresh to retry.`
-        : healthSnapshot.processing_ready === false
-        ? "The API is available, but its background worker is offline. Queued processing will wait for a worker."
-        : "");
+      if (failures.length) {
+        showNotice(`Could not load ${failures.join(", ")}. Select Refresh to retry.`);
+      } else if (healthSnapshot.processing_ready === false) {
+        showNotice(
+          "The API is available, but its background worker is offline. Queued processing will wait for a worker.",
+          "info",
+        );
+      } else {
+        setNotice("");
+      }
     })();
 
     const trackedRequest = request.finally(() => {
@@ -215,11 +289,130 @@ export default function App() {
     return promise;
   }
 
-  async function refresh(): Promise<void> {
+  function fetchChatConversations(epoch: number, token: string): Promise<ChatConversation[]> {
+    if (conversationListRequest.current?.epoch === epoch) return conversationListRequest.current.promise;
+    const promise = api("/chat/conversations").finally(() => {
+      if (conversationListRequest.current?.promise === promise) conversationListRequest.current = null;
+    });
+    conversationListRequest.current = { epoch, promise };
+    return promise;
+  }
+
+  function fetchConversationMessages(
+    conversationId: string,
+    epoch: number,
+  ): Promise<ChatConversationMessage[]> {
+    const key = `${epoch}:${conversationId}`;
+    if (conversationMessagesRequest.current?.key === key) {
+      return conversationMessagesRequest.current.promise;
+    }
+    const promise = api(`/chat/conversations/${encodeURIComponent(conversationId)}/messages`).finally(() => {
+      if (conversationMessagesRequest.current?.promise === promise) {
+        conversationMessagesRequest.current = null;
+      }
+    });
+    conversationMessagesRequest.current = { key, promise };
+    return promise;
+  }
+
+  async function loadConversationList(
+    epoch = sessionEpoch.current,
+    token = sessionStorage.getItem(ACCESS_TOKEN_KEY) || "",
+  ): Promise<void> {
+    if (!token || !isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+    const sequence = ++conversationListSequence.current;
+    setConversationListLoading(true);
+    try {
+      const nextConversations = await fetchChatConversations(epoch, token);
+      if (
+        !isSessionCurrent(epoch, token)
+        || verifiedSessionEpoch.current !== epoch
+        || sequence !== conversationListSequence.current
+      ) return;
+      setConversations(nextConversations);
+      conversationListLoadedEpoch.current = epoch;
+      const selectedId = selectedConversationIdRef.current;
+      if (!nextConversations.some((conversation) => conversation.id === selectedId)) {
+        const savedId = sessionStorage.getItem(SELECTED_CONVERSATION_KEY);
+        const nextId = nextConversations.some((conversation) => conversation.id === savedId)
+          ? savedId
+          : nextConversations[0]?.id || null;
+        selectConversation(nextId);
+      }
+      if (!nextConversations.length) selectConversation(null);
+      setChatError("");
+    } catch {
+      if (isSessionCurrent(epoch, token) && sequence === conversationListSequence.current) {
+        setChatError("Could not load your conversations. Select Refresh to retry.");
+      }
+    } finally {
+      if (isSessionCurrent(epoch, token) && sequence === conversationListSequence.current) {
+        setConversationListLoading(false);
+      }
+    }
+  }
+
+  async function loadConversationMessages(
+    conversationId: string,
+    epoch = sessionEpoch.current,
+    token = sessionStorage.getItem(ACCESS_TOKEN_KEY) || "",
+  ): Promise<void> {
+    if (
+      !token
+      || !isSessionCurrent(epoch, token)
+      || verifiedSessionEpoch.current !== epoch
+      || selectedConversationIdRef.current !== conversationId
+    ) return;
+    const sequence = ++conversationMessagesSequence.current;
+    setConversationMessagesLoading(true);
+    try {
+      const messages = await fetchConversationMessages(conversationId, epoch);
+      if (
+        !isSessionCurrent(epoch, token)
+        || verifiedSessionEpoch.current !== epoch
+        || selectedConversationIdRef.current !== conversationId
+        || sequence !== conversationMessagesSequence.current
+      ) return;
+      setConversationMessages(messages);
+      setChatError("");
+    } catch {
+      if (
+        isSessionCurrent(epoch, token)
+        && selectedConversationIdRef.current === conversationId
+        && sequence === conversationMessagesSequence.current
+      ) {
+        setChatError("Could not load this conversation. Select Refresh to retry.");
+      }
+    } finally {
+      if (
+        isSessionCurrent(epoch, token)
+        && selectedConversationIdRef.current === conversationId
+        && sequence === conversationMessagesSequence.current
+      ) {
+        setConversationMessagesLoading(false);
+      }
+    }
+  }
+
+  async function refreshWorkspaceData(): Promise<void> {
     const epoch = sessionEpoch.current;
     const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
     if (!token || verifiedSessionEpoch.current !== epoch) return;
     await loadDashboardData(epoch, token, health);
+  }
+
+  async function refresh(): Promise<void> {
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!token || verifiedSessionEpoch.current !== epoch) return;
+    await Promise.all([
+      loadDashboardData(epoch, token, health),
+      loadConversationList(epoch, token),
+    ]);
+    const activeConversationId = selectedConversationIdRef.current;
+    if (activeConversationId) {
+      await loadConversationMessages(activeConversationId, epoch, token);
+    }
   }
 
   useEffect(() => {
@@ -227,6 +420,32 @@ export default function App() {
     initializationStarted.current = true;
     void initializeSession();
   }, []);
+
+  useEffect(() => {
+    if (!authenticated) return;
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (token && verifiedSessionEpoch.current === epoch) void loadConversationList(epoch, token);
+  }, [authenticated]);
+
+  useEffect(() => {
+    if (
+      !authenticated
+      || conversationListLoadedEpoch.current !== sessionEpoch.current
+      || !selectedConversationId
+    ) {
+      if (!selectedConversationId) {
+        setConversationMessages([]);
+        setConversationMessagesLoading(false);
+      }
+      return;
+    }
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (token && verifiedSessionEpoch.current === epoch) {
+      void loadConversationMessages(selectedConversationId, epoch, token);
+    }
+  }, [authenticated, selectedConversationId, conversationListLoading]);
 
   useEffect(() => {
     const canAccessProtectedData = health.status !== "checking"
@@ -241,12 +460,9 @@ export default function App() {
     };
     const reportIfCurrent = (error: unknown) => {
       if (isSessionCurrent(epoch, token) && verifiedSessionEpoch.current === epoch) {
-        setNotice(error instanceof Error ? error.message : "Could not load workspace data.");
+        showNotice(error instanceof Error ? error.message : "Could not load workspace data.");
       }
     };
-    if (tab === "Chat History") {
-      api("/chat/history").then(applyIfCurrent(setHistory)).catch(reportIfCurrent);
-    }
     if (tab === "Golden Datasets" || tab === "Evaluation") {
       api("/evaluation/golden").then(applyIfCurrent(setGoldenExamples)).catch(reportIfCurrent);
     }
@@ -259,20 +475,33 @@ export default function App() {
     if (!files.length) return;
     setBusy(true);
     setNotice("");
+    setNoticeType("error");
     const form = new FormData();
     files.forEach((file) => form.append("files", file));
     try {
       const data = await api("/documents/upload", { method: "POST", body: form });
-      const messages = data.results.map((result) =>
-        result.status === "COMPLETED"
-          ? `Indexed ${result.filename} (${result.chunks} chunks)`
-          : `${result.filename}: ${result.error_message || "Processing failed"}`
-      );
+      const messages = data.results.map((result) => {
+        const status = String(result.status || "UNKNOWN").toUpperCase();
+        if (status === "COMPLETED") return `${result.filename}: indexed (${result.chunks || 0} chunks).`;
+        if (status === "QUEUED") return `${result.filename}: uploaded and queued for processing.`;
+        if (status === "PROCESSING") return `${result.filename}: uploaded; processing has started.`;
+        if (status === "PENDING") return `${result.filename}: uploaded; waiting for processing.`;
+        if (status === "FAILED") {
+          return `${result.filename}: ${result.error?.error_message || result.error_message || "Document processing failed."}`;
+        }
+        return `${result.filename}: uploaded with status ${status.toLowerCase()}.`;
+      });
+      const statuses = data.results.map((result) => String(result.status || "").toUpperCase());
       setFiles([]);
-      await refresh();
-      setNotice(messages.join(" • "));
+      await refreshWorkspaceData();
+      const noticeType = statuses.includes("FAILED")
+        ? "error"
+        : statuses.some((status) => ["QUEUED", "PROCESSING", "PENDING"].includes(status))
+        ? "info"
+        : "success";
+      showNotice(messages.join(" • "), noticeType);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Upload failed.");
+      showNotice(error instanceof Error ? error.message : "Upload failed.");
     } finally {
       setBusy(false);
     }
@@ -281,27 +510,197 @@ export default function App() {
   async function removeDocument(id) {
     try {
       await api("/documents/" + id, { method: "DELETE" });
-      await refresh();
+      await refreshWorkspaceData();
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Delete failed.");
+      showNotice(error instanceof Error ? error.message : "Delete failed.");
     }
   }
 
-  async function ask() {
-    if (question.trim().length < 2) return;
-    setBusy(true);
+  async function createNewConversation(): Promise<string | null> {
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (
+      !token
+      || verifiedSessionEpoch.current !== epoch
+      || newConversationBusy
+      || createConversationInFlight.current
+    ) return null;
+    createConversationInFlight.current = true;
+    setNewConversationBusy(true);
+    setChatError("");
+    conversationListSequence.current += 1;
+    try {
+      const conversation = await api("/chat/conversations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "New chat" })
+      });
+      if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return null;
+      setConversations((items) => [conversation, ...items.filter((item) => item.id !== conversation.id)]);
+      selectConversation(conversation.id);
+      setTab("AI Assistant");
+      return conversation.id;
+    } catch (error) {
+      if (isSessionCurrent(epoch, token)) {
+        setChatError(error instanceof Error ? error.message : "Could not start a new conversation.");
+      }
+      return null;
+    } finally {
+      createConversationInFlight.current = false;
+      setNewConversationBusy(false);
+    }
+  }
+
+  async function renameConversation(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const conversationId = renamingConversationId;
+    const title = renameDraft.trim();
+    if (!conversationId || !title) return;
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!token || verifiedSessionEpoch.current !== epoch) return;
+    try {
+      const updated = await api(`/chat/conversations/${encodeURIComponent(conversationId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title })
+      });
+      if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+      setConversations((items) => items.map((item) =>
+        item.id === conversationId ? { ...item, title: updated.title, updated_at: updated.updated_at } : item
+      ));
+      setRenamingConversationId(null);
+      setRenameDraft("");
+    } catch (error) {
+      if (isSessionCurrent(epoch, token)) {
+        setChatError(error instanceof Error ? error.message : "Could not rename this conversation.");
+      }
+    }
+  }
+
+  async function deleteConversation(conversation: ChatConversation) {
+    if (!window.confirm(`Delete "${conversation.title}" and all of its messages? This cannot be undone.`)) return;
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!token || verifiedSessionEpoch.current !== epoch) return;
+    try {
+      await api(`/chat/conversations/${encodeURIComponent(conversation.id)}`, { method: "DELETE" });
+      if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+      const remaining = conversations.filter((item) => item.id !== conversation.id);
+      setConversations(remaining);
+      if (selectedConversationIdRef.current === conversation.id) {
+        selectConversation(remaining[0]?.id || null);
+      }
+    } catch (error) {
+      if (isSessionCurrent(epoch, token)) {
+        setChatError(error instanceof Error ? error.message : "Could not delete this conversation.");
+      }
+    }
+  }
+
+  async function ask(questionOverride?: string) {
+    const userQuestion = (questionOverride ?? chatDraft).trim();
+    if (userQuestion.length < 2 || chatBusy) return;
+    let conversationId: string | null = selectedConversationIdRef.current;
+    if (!conversationId) {
+      conversationId = await createNewConversation();
+      if (!conversationId) return;
+    }
+
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!token || verifiedSessionEpoch.current !== epoch) return;
+    const requestSequence = ++chatRequestSequence.current;
+    conversationMessagesSequence.current += 1;
+    conversationMessagesRequest.current = null;
+    const userMessageId = `pending-user-${requestSequence}`;
+    const assistantMessageId = `pending-assistant-${requestSequence}`;
+    setChatBusy(true);
+    setChatDraft("");
+    setChatError("");
+    setConversationMessages((messages) => [
+      ...messages,
+      {
+        id: userMessageId,
+        role: "user",
+        content: userQuestion,
+        created_at: new Date().toISOString()
+      },
+      {
+        id: assistantMessageId,
+        role: "assistant",
+        content: "",
+        state: "loading",
+        created_at: new Date().toISOString()
+      }
+    ]);
     try {
       const data = await api("/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, top_k: 5 })
+        body: JSON.stringify({ question: userQuestion, conversation_id: conversationId, top_k: 5 })
       });
-      setAnswer(data);
-      setHistory((items) => [{ question, ...data }, ...items]);
+      if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+      const createdAt = new Date().toISOString();
+      setConversations((items) => items.map((item) =>
+        item.id === conversationId
+          ? {
+            ...item,
+            title: data.conversation_title || item.title,
+            updated_at: data.conversation_updated_at || createdAt,
+            message_count: item.message_count + 1
+          }
+          : item
+      ));
+      if (selectedConversationIdRef.current === conversationId) {
+        setConversationMessages((messages) => [
+          ...messages.filter((message) => message.id !== userMessageId && message.id !== assistantMessageId),
+          {
+            id: `${data.id}:user`,
+            turn_id: data.id,
+            role: "user",
+            content: userQuestion,
+            created_at: createdAt
+          },
+          {
+            id: `${data.id}:assistant`,
+            turn_id: data.id,
+            role: "assistant",
+            content: data.answer,
+            generation_mode: data.generation_mode,
+            sources: data.sources || [],
+            created_at: createdAt
+          }
+        ]);
+      }
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Chat request failed.");
+      if (
+        isSessionCurrent(epoch, token)
+        && verifiedSessionEpoch.current === epoch
+        && selectedConversationIdRef.current === conversationId
+      ) {
+        const message = error instanceof Error ? error.message : "The assistant could not generate a response.";
+        setChatError(message);
+        setConversationMessages((messages) => [
+          ...messages.filter((item) => item.id !== assistantMessageId),
+          {
+            id: assistantMessageId,
+            role: "assistant",
+            content: "The response could not be generated. Check the error below and retry.",
+            state: "error",
+            retryQuestion: userQuestion
+          }
+        ]);
+      }
     } finally {
-      setBusy(false);
+      if (requestSequence === chatRequestSequence.current) setChatBusy(false);
+    }
+  }
+
+  function handleChatKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void ask();
     }
   }
 
@@ -314,7 +713,7 @@ export default function App() {
         body: JSON.stringify({ entity, depth: 3, algorithm: "bfs" })
       }));
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Graph query failed.");
+      showNotice(error instanceof Error ? error.message : "Graph query failed.");
     }
   }
 
@@ -337,7 +736,7 @@ export default function App() {
         })
       }));
     } catch (error) {
-      setNotice(error instanceof SyntaxError ? "Golden dataset JSON is invalid." : error instanceof Error ? error.message : "Evaluation failed.");
+      showNotice(error instanceof SyntaxError ? "Golden dataset JSON is invalid." : error instanceof Error ? error.message : "Evaluation failed.");
     } finally {
       setBusy(false);
     }
@@ -356,10 +755,10 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(dataset.map((example) => ({ ...example, dataset_version: datasetVersion })))
       });
-      setNotice(`Saved ${saved.created} golden example(s).`);
+      showNotice(`Saved ${saved.created} golden example(s).`, "success");
       setGoldenExamples(await api("/evaluation/golden"));
     } catch (error) {
-      setNotice(error instanceof SyntaxError ? "Golden dataset JSON is invalid." : error instanceof Error ? error.message : "Could not save dataset.");
+      showNotice(error instanceof SyntaxError ? "Golden dataset JSON is invalid." : error instanceof Error ? error.message : "Could not save dataset.");
     }
   }
 
@@ -370,7 +769,7 @@ export default function App() {
       setEvalData(result);
       setEvaluationMetrics(result.metrics);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Evaluation failed.");
+      showNotice(error instanceof Error ? error.message : "Evaluation failed.");
     } finally {
       setBusy(false);
     }
@@ -381,7 +780,7 @@ export default function App() {
       await api(`/evaluation/golden/${id}`, { method: "DELETE" });
       setGoldenExamples((items) => items.filter((item) => item.id !== id));
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not delete the example.");
+      showNotice(error instanceof Error ? error.message : "Could not delete the example.");
     }
   }
 
@@ -444,7 +843,7 @@ export default function App() {
         body: JSON.stringify({ question, top_k: 5 })
       }));
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Workflow failed.");
+      showNotice(error instanceof Error ? error.message : "Workflow failed.");
     } finally {
       setBusy(false);
     }
@@ -522,7 +921,7 @@ export default function App() {
           </div>
         </header>
 
-        {notice && <div className="notice"><AlertCircle size={17} /><span>{notice}</span><button onClick={() => setNotice("")}><X size={15} /></button></div>}
+        {notice && <div className={`notice ${noticeType}`} role={noticeType === "error" ? "alert" : "status"}><AlertCircle size={17} /><span>{notice}</span><button onClick={() => setNotice("")}><X size={15} /></button></div>}
 
         {tab === "Overview" && (
           <>
@@ -581,8 +980,12 @@ export default function App() {
                 <div className="document-list">{documents.map((document) =>
                   <div className="document-row" key={document.id}>
                     <div className="document-icon"><FileText size={19} /></div>
-                    <div className="document-copy"><strong>{document.filename}</strong><span>{document.characters?.toLocaleString() || 0} characters · {document.chunks || 0} chunks · {document.entities || 0} entities</span></div>
-                    <span className={`status-badge ${String(document.status).toLowerCase()}`}>{document.status}</span>
+                    <div className="document-copy">
+                      <strong>{document.filename}</strong>
+                      <span>{document.characters?.toLocaleString() || 0} characters · {document.chunks || 0} chunks · {document.entities || 0} entities</span>
+                      {document.status === "FAILED" && document.error?.error_message && <small className="document-status-detail">{document.error.error_message}</small>}
+                    </div>
+                    <span className={`status-badge ${String(document.status).toLowerCase()}`}>{String(document.status).toLowerCase() === "queued" ? "QUEUED" : document.status}</span>
                     <button className="icon-button" title="Delete document" onClick={() => removeDocument(document.id)}><Trash2 size={16} /></button>
                   </div>
                 )}</div>}
@@ -591,18 +994,104 @@ export default function App() {
         )}
 
         {(tab === "AI Assistant" || tab === "Chat History") && (
-          <div className="chat-layout">
-            {tab === "AI Assistant" && <div className="panel chat-panel">
-              <SectionTitle title="Evidence-grounded assistant" subtitle="Answers include retrieved sources and retrieval scores" />
-              <textarea value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask a question about your uploaded documents…" />
-              <button className="primary-button" disabled={busy || question.trim().length < 2} onClick={ask}>{busy ? "Thinking…" : "Ask InsureGraph"}</button>
-              {answer && <Answer answer={answer} />}
-            </div>}
-            {tab === "Chat History" && <div className="panel">
-              <SectionTitle title="Chat history" subtitle="This session only" />
-              {history.length === 0 ? <Empty icon={History} text="No questions have been asked yet." /> :
-                <div className="history-list">{history.map((item, index) => <article key={index}><strong>{item.question}</strong><p>{item.answer}</p></article>)}</div>}
-            </div>}
+          <div className="conversation-shell">
+            <aside className="conversation-sidebar">
+              <div className="conversation-sidebar-heading">
+                <div><strong>Conversations</strong><span>Private to your workspace</span></div>
+                <button className="icon-button" disabled={newConversationBusy} onClick={() => void createNewConversation()} title="Start a new chat" aria-label="Start a new chat"><MessageSquare size={17} /></button>
+              </div>
+              <button className="primary-button new-chat-button" disabled={newConversationBusy} onClick={() => void createNewConversation()}>
+                <MessageSquare size={16} /> {newConversationBusy ? "Starting…" : "New Chat"}
+              </button>
+              {conversationListLoading && conversations.length === 0
+                ? <p className="conversation-sidebar-state">Loading conversations…</p>
+                : conversations.length === 0
+                ? <p className="conversation-sidebar-state">No conversations yet. Start a new chat to ask your first question.</p>
+                : <div className="conversation-list">
+                  {conversations.map((conversation) =>
+                    <div className={`conversation-list-item ${selectedConversationId === conversation.id ? "selected" : ""}`} key={conversation.id}>
+                      {renamingConversationId === conversation.id
+                        ? <form className="conversation-rename-form" onSubmit={renameConversation}>
+                          <input
+                            aria-label="Conversation title"
+                            value={renameDraft}
+                            maxLength={200}
+                            autoFocus
+                            onChange={(event) => setRenameDraft(event.target.value)}
+                            onKeyDown={(event) => { if (event.key === "Escape") setRenamingConversationId(null); }}
+                          />
+                          <button className="icon-button" type="submit" disabled={!renameDraft.trim()} title="Save title" aria-label="Save title"><CheckCircle2 size={15} /></button>
+                          <button className="icon-button" type="button" onClick={() => setRenamingConversationId(null)} title="Cancel rename" aria-label="Cancel rename"><X size={15} /></button>
+                        </form>
+                        : <>
+                          <button className="conversation-select" onClick={() => selectConversation(conversation.id)} title={conversation.title}>
+                            <span>{conversation.title}</span>                            <small>{conversation.message_count} turns</small>
+                          </button>
+                          <div className="conversation-actions">
+                            <button className="icon-button" onClick={() => { setRenamingConversationId(conversation.id); setRenameDraft(conversation.title); }} title="Rename conversation" aria-label={`Rename ${conversation.title}`}><span className="rename-glyph">Aa</span></button>
+                            <button className="icon-button" onClick={() => void deleteConversation(conversation)} title="Delete conversation" aria-label={`Delete ${conversation.title}`}><Trash2 size={14} /></button>
+                          </div>
+                        </>}
+                    </div>
+                  )}
+                </div>}
+            </aside>
+            <section className="conversation-main" aria-label="AI conversation">
+              <header className="conversation-header">
+                <div>
+                  <span className="eyebrow">INSUREGRAPH AI</span>
+                  <h2>{conversations.find((item) => item.id === selectedConversationId)?.title || "New conversation"}</h2>
+                </div>
+                {conversationMessagesLoading && <span className="conversation-loading-label">Loading messages…</span>}
+              </header>
+              {chatError && <div className="chat-error" role="alert"><AlertCircle size={16} /><span>{chatError}</span><button onClick={() => void refresh()}>Retry</button></div>}
+              <div className="conversation-messages" role="log" aria-live="polite" aria-label="Conversation messages">
+                {conversationMessagesLoading
+                  ? <div className="conversation-empty"><span className="typing-indicator"><i /><i /><i /></span><p>Loading this conversation…</p></div>
+                  : conversationMessages.length === 0
+                  ? <div className="conversation-empty"><div className="empty-chat-icon"><BrainCircuit size={25} /></div><h3>What would you like to know?</h3><p>Ask a question about your uploaded documents. Answers are generated automatically and include source references.</p></div>
+                  : conversationMessages.map((message) =>
+                    <article className={`chat-message ${message.role}`} key={message.id}>
+                      <div className="chat-avatar">{message.role === "user" ? "You" : <BrainCircuit size={16} />}</div>
+                      <div className="chat-message-content">
+                        <div className="chat-message-label">{message.role === "user" ? "You" : "InsureGraph AI"}</div>
+                        {message.state === "loading"
+                          ? <div className="typing-indicator" aria-label="Assistant is thinking"><i /><i /><i /></div>
+                          : <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div>}
+                        {message.state === "error" && message.retryQuestion &&
+                          <button className="secondary-button retry-answer" onClick={() => void ask(message.retryQuestion)}><RefreshCw size={14} /> Retry response</button>}
+                        {message.role === "assistant" && message.generation_mode && <small className="generation-label">{message.generation_mode.replace(/_/g, " ")}</small>}
+                        {message.role === "assistant" && Boolean(message.sources?.length) &&
+                          <details className="message-sources">
+                            <summary>Sources ({message.sources?.length})</summary>
+                            {message.sources?.map((source, index) =>
+                              <article key={`${source.source_id}-${index}`}>
+                                <strong>{source.filename}</strong>{source.score !== undefined && <small> · relevance {source.score.toFixed(2)}</small>}
+                                <p>{source.text}</p>
+                              </article>
+                            )}
+                          </details>}
+                      </div>
+                    </article>
+                  )}
+              </div>
+              <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
+                <textarea
+                  value={chatDraft}
+                  onChange={(event) => setChatDraft(event.target.value)}
+                  onKeyDown={handleChatKeyDown}
+                  placeholder="Message InsureGraph AI…"
+                  aria-label="Message InsureGraph AI"
+                  rows={2}
+                  disabled={chatBusy}
+                />
+                <button className="primary-button" type="submit" disabled={chatBusy || chatDraft.trim().length < 2} aria-label="Send message">
+                  {chatBusy ? <span className="typing-indicator"><i /><i /><i /></span> : <ArrowRight size={18} />}
+                  <span>{chatBusy ? "Thinking…" : "Send"}</span>
+                </button>
+                <small>AI responses may be imperfect. Verify important details against the cited source documents.</small>
+              </form>
+            </section>
           </div>
         )}
 
@@ -746,7 +1235,7 @@ export default function App() {
           <div className="panel">
             <SectionTitle title="API and provider configuration" subtitle="Configure backend services through environment variables" />
             <div className="settings-grid">
-              <article><strong>{providerName} · {providerStatus?.status || "checking"}</strong><p>{providerConfiguration} The API never returns key contents.</p><button className="secondary-button" onClick={() => api("/llm/validate", { method: "POST" }).then(setProviderStatus).catch((error) => setNotice(error.message))}>Validate credentials</button></article>
+              <article><strong>{providerName} · {providerStatus?.status || "checking"}</strong><p>{providerConfiguration} The API never returns key contents.</p><button className="secondary-button" onClick={() => api("/llm/validate", { method: "POST" }).then(setProviderStatus).catch((error) => showNotice(error.message))}>Validate credentials</button></article>
               <article><strong>Vector backend</strong><p>Set CHROMA_PERSIST_DIR for persistent vector storage. TF-IDF fallback remains available.</p></article>
               <article><strong>Neo4j</strong><p>Set NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD to persist the graph. NetworkX remains the local graph.</p></article>
             </div>
@@ -769,17 +1258,6 @@ function SectionTitle({ title, subtitle }) {
 
 function Empty({ icon: Icon, text }) {
   return <div className="empty-state"><Icon size={28} /><p>{text}</p></div>;
-}
-
-function Answer({ answer }) {
-  return <div className="answer-card">
-    <div className="answer-heading"><strong>ANSWER</strong><span>{answer.generation_mode}</span></div>
-    <p>{answer.answer}</p>
-    <h3>Retrieved evidence ({answer.sources?.length || 0})</h3>
-    {answer.sources?.map((source, index) =>
-      <details key={index}><summary>{source.filename} · chunk {source.chunk_index} · score {source.score ?? "—"}</summary><p>{source.text}</p></details>
-    )}
-  </div>;
 }
 
 type AuthenticationLandingProps = {

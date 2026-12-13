@@ -15,8 +15,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app.auth import hash_password, verify_password
 from app.db_models import (
-    Base, Document, DocumentChunk, DocumentDeletion, GraphEdge, GraphNode,
-    ProcessingJob, WorkflowRun, utc_now,
+    Base, ChatConversation, ChatMessage, Document, DocumentChunk, DocumentDeletion,
+    GraphEdge, GraphNode, ProcessingJob, User, WorkflowRun, utc_now,
 )
 from app.evaluation import prf, run_evaluation
 from app.knowledge_graph import shortest_path, traverse
@@ -224,7 +224,7 @@ def test_rag_answer_requires_known_source_citation(monkeypatch):
         "Is the claim active?",
         [{"filename": "claims.txt", "chunk_index": 0, "text": "Claim CLM-501 is active.", "score": 0.9}],
     )
-    assert mode == "openai_verbatim_evidence"
+    assert mode == "openai_cited_answer"
     assert answer.startswith("[S1] Claim CLM-501 is active.")
 
     class UnsupportedCitationClient:
@@ -242,22 +242,28 @@ def test_rag_answer_requires_known_source_citation(monkeypatch):
     assert mode == "local_extractive_grounding_fallback"
     assert "retrieved evidence excerpts" in answer
 
-    class UnsupportedStatementClient:
+def test_chat_strict_generation_rejects_ungrounded_provider_output(monkeypatch):
+    import app.llm as llm_module
+    import app.providers as provider_module
+
+    class UnsupportedCitationClient:
         class chat:
             class completions:
                 @staticmethod
                 def create(**_kwargs):
                     return SimpleNamespace(
-                        choices=[SimpleNamespace(message=SimpleNamespace(content="[S1] Claim CLM-501 is approved."))]
+                        choices=[SimpleNamespace(message=SimpleNamespace(content="The claim is approved. [S99]"))]
                     )
 
-    monkeypatch.setattr(llm_module.provider, "_client", UnsupportedStatementClient())
-    answer, mode = generate_answer(
-        "Is the claim approved?",
-        [{"filename": "claims.txt", "chunk_index": 0, "text": "Claim CLM-501 is active.", "score": 0.9}],
-    )
-    assert mode == "local_extractive_grounding_fallback"
-    assert "retrieved evidence excerpts" in answer
+    monkeypatch.setattr(provider_module, "OPENAI_API_KEY", "sk-test-only")
+    monkeypatch.setattr(llm_module.provider, "_client", UnsupportedCitationClient())
+    with pytest.raises(provider_module.ProviderError) as error:
+        generate_answer(
+            "Is the claim approved?",
+            [{"filename": "claims.txt", "chunk_index": 0, "text": "Claim CLM-501 is active.", "score": 0.9}],
+            require_provider=True,
+        )
+    assert error.value.code == "ungrounded_provider_response"
 
 
 def test_invalid_openai_credentials_are_classified_without_key_leak(monkeypatch):
@@ -388,12 +394,224 @@ def test_upload_persists_document_chunks_and_chat(api_client):
         assert job.status == "COMPLETED"
         assert db.scalar(select(func.count()).select_from(DocumentChunk).where(DocumentChunk.document_id == stored.id)) > 0
     chat = client.post("/api/chat", json={"question": "What claim is assigned?", "top_k": 5})
-    assert chat.status_code == 200
-    assert chat.json()["generation_mode"].startswith("local_extractive")
-    assert chat.json()["sources"][0]["filename"] == "facts.txt"
+    assert chat.status_code == 503
+    assert chat.json()["detail"]["code"] == "provider_not_configured"
     workflow = client.post("/api/workflow/run", json={"question": "What claim is assigned?", "top_k": 5})
     assert workflow.status_code == 200
     assert [step["status"] for step in workflow.json()["trace"]] == ["completed", "completed", "completed"]
+
+
+def test_chat_uses_provider_without_credential_validation_and_persists_owned_conversations(
+    api_client,
+    monkeypatch,
+):
+    client, session_factory, _engine, main, auth, _providers = api_client
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "JWT_SECRET", "test-secret-with-more-than-thirty-two-characters")
+    owner = client.post(
+        "/api/auth/register",
+        json={"email": "chat-owner@example.test", "password": "a-long-test-password-123"},
+    ).json()
+    other = client.post(
+        "/api/auth/register",
+        json={"email": "chat-other@example.test", "password": "another-long-password-123"},
+    ).json()
+    owner_headers = {"Authorization": f"Bearer {owner['access_token']}"}
+    other_headers = {"Authorization": f"Bearer {other['access_token']}"}
+
+    class FakeGemini:
+        name = "gemini"
+        configured = True
+
+        def __init__(self):
+            self.answer_calls = 0
+            self.validation_calls = 0
+
+        def answer(self, _question, _context):
+            self.answer_calls += 1
+            return "The record shows that claim CLM-501 is currently active. [S1]"
+
+        def validate_credentials(self):
+            self.validation_calls += 1
+            raise AssertionError("Chat must not require credential validation.")
+
+    from app import llm
+
+    fake_provider = FakeGemini()
+    monkeypatch.setattr(llm, "provider", fake_provider)
+    monkeypatch.setattr(
+        main.retriever,
+        "search",
+        lambda *_args, **_kwargs: [{
+            "id": "chat-source-1",
+            "document_id": "chat-document-1",
+            "filename": "claims.pdf",
+            "chunk_index": 0,
+            "text": "Claim CLM-501 is active.",
+            "score": 0.9,
+        }],
+    )
+
+    unauthenticated_create = client.post("/api/chat/conversations", json={})
+    assert unauthenticated_create.status_code == 401
+    conversation_response = client.post(
+        "/api/chat/conversations",
+        json={},
+        headers=owner_headers,
+    )
+    assert conversation_response.status_code == 201
+    conversation_id = conversation_response.json()["id"]
+    generated = client.post(
+        "/api/chat",
+        json={"question": "What is the current state of claim CLM-501?", "conversation_id": conversation_id},
+        headers=owner_headers,
+    )
+    assert generated.status_code == 200
+    assert generated.json()["generation_mode"] == "gemini_cited_answer"
+    assert generated.json()["answer"].startswith("The record shows")
+    assert fake_provider.answer_calls == 1
+    assert fake_provider.validation_calls == 0
+    with session_factory() as db:
+        stored_conversation = db.get(ChatConversation, conversation_id)
+        stored_message = db.scalar(
+            select(ChatMessage).where(ChatMessage.conversation_id == conversation_id)
+        )
+        assert stored_conversation is not None
+        assert stored_message is not None
+        assert stored_message.owner_id == stored_conversation.owner_id
+        db.add(ChatMessage(
+            id="legacy-ownerless-message",
+            owner_id=None,
+            conversation_id=conversation_id,
+            question="Legacy ownerless question",
+            answer="Legacy ownerless answer",
+            generation_mode="legacy",
+            sources=[],
+        ))
+        db.commit()
+
+    messages = client.get(
+        f"/api/chat/conversations/{conversation_id}/messages",
+        headers=owner_headers,
+    )
+    assert messages.status_code == 200
+    assert [message["role"] for message in messages.json()] == ["user", "assistant"]
+    assert messages.json()[1]["content"] == generated.json()["answer"]
+    conversation = client.get("/api/chat/conversations", headers=owner_headers).json()[0]
+    assert conversation["title"] == "What is the current state of claim CLM-501?"
+    assert conversation["message_count"] == 1
+    assert client.get("/api/chat/conversations", headers=other_headers).json() == []
+    assert client.get(
+        f"/api/chat/conversations/{conversation_id}/messages",
+        headers=other_headers,
+    ).status_code == 404
+    assert client.patch(
+        f"/api/chat/conversations/{conversation_id}",
+        json={"title": "Private claim chat"},
+        headers=other_headers,
+    ).status_code == 404
+    assert client.delete(
+        f"/api/chat/conversations/{conversation_id}",
+        headers=other_headers,
+    ).status_code == 404
+    assert client.post(
+        "/api/chat",
+        json={"question": "Read someone else's chat", "conversation_id": conversation_id},
+        headers=other_headers,
+    ).status_code == 404
+
+    renamed = client.patch(
+        f"/api/chat/conversations/{conversation_id}",
+        json={"title": "Private claim chat"},
+        headers=owner_headers,
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["title"] == "Private claim chat"
+    assert client.delete(
+        f"/api/chat/conversations/{conversation_id}",
+        headers=owner_headers,
+    ).status_code == 200
+    assert client.get(
+        f"/api/chat/conversations/{conversation_id}/messages",
+        headers=owner_headers,
+    ).status_code == 404
+    with session_factory() as db:
+        assert db.get(ChatConversation, conversation_id) is None
+        assert db.scalar(select(func.count()).select_from(ChatMessage).where(
+            ChatMessage.conversation_id == conversation_id
+        )) == 0
+
+
+def test_provider_failure_rolls_back_new_chat_conversation(api_client, monkeypatch):
+    client, session_factory, _engine, main, auth, providers = api_client
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "JWT_SECRET", "test-secret-with-more-than-thirty-two-characters")
+    registered = client.post(
+        "/api/auth/register",
+        json={"email": "failed-chat@example.test", "password": "a-long-test-password-123"},
+    ).json()
+    headers = {"Authorization": f"Bearer {registered['access_token']}"}
+    monkeypatch.setattr(
+        main.retriever,
+        "search",
+        lambda *_args, **_kwargs: [{
+            "id": "chat-source-failure",
+            "document_id": "chat-document-failure",
+            "filename": "claims.pdf",
+            "chunk_index": 0,
+            "text": "Claim CLM-501 is active.",
+            "score": 0.9,
+        }],
+    )
+
+    def fail_generation(*_args, **_kwargs):
+        raise providers.ProviderError("provider_unavailable", "Provider is temporarily unavailable.")
+
+    monkeypatch.setattr(main, "generate_answer", fail_generation)
+    failed = client.post(
+        "/api/chat",
+        json={"question": "What is the current state of claim CLM-501?"},
+        headers=headers,
+    )
+    assert failed.status_code == 503
+    assert failed.json()["detail"]["code"] == "provider_unavailable"
+    with session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(ChatConversation)) == 0
+        assert db.scalar(select(func.count()).select_from(ChatMessage)) == 0
+
+
+def test_chat_conversation_filter_is_unrestricted_when_authentication_is_disabled(api_client):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+    with session_factory() as db:
+        db.add_all([
+            User(
+                id="disabled-auth-owner-a",
+                email="disabled-owner-a@example.test",
+                password_hash="unused",
+            ),
+            User(
+                id="disabled-auth-owner-b",
+                email="disabled-owner-b@example.test",
+                password_hash="unused",
+            ),
+        ])
+        db.commit()
+        db.add_all([
+            ChatConversation(id="disabled-auth-conversation-a", owner_id="disabled-auth-owner-a", title="A"),
+            ChatConversation(id="disabled-auth-conversation-b", owner_id="disabled-auth-owner-b", title="B"),
+            ChatConversation(id="disabled-auth-conversation-public", owner_id=None, title="Public"),
+        ])
+        db.commit()
+
+    response = client.get("/api/chat/conversations")
+    assert response.status_code == 200
+    assert {conversation["id"] for conversation in response.json()} == {
+        "disabled-auth-conversation-a",
+        "disabled-auth-conversation-b",
+        "disabled-auth-conversation-public",
+    }
 
 
 def test_multiple_uploads_are_isolated_and_delete_cascades(api_client):
@@ -422,6 +640,73 @@ def test_multiple_uploads_are_isolated_and_delete_cascades(api_client):
         assert db.scalar(select(func.count()).select_from(DocumentChunk).where(DocumentChunk.document_id == doc_id)) == 0
         assert db.get(GraphNode, f"document:{doc_id}") is None
         assert db.scalar(select(func.count()).select_from(GraphEdge).where(GraphEdge.document_id == doc_id)) == 0
+
+
+def test_pdf_upload_response_reports_completed_queued_processing_and_failed_states(
+    api_client,
+    monkeypatch,
+):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    from app import document_service, tasks
+    from app.celery_app import celery_app
+
+    original_extract_text = document_service.extract_text
+    monkeypatch.setattr(document_service, "extract_text", lambda *_args: "Policy PL-501 covers fire damage.")
+    completed_response = client.post(
+        "/api/documents/upload",
+        files=[("files", ("policy.pdf", b"pdf test payload", "application/pdf"))],
+    )
+    assert completed_response.status_code == 200
+    completed = completed_response.json()["results"][0]
+    assert completed["status"] == "COMPLETED"
+    assert next(item for item in client.get("/api/documents").json() if item["id"] == completed["id"])["status"] == "COMPLETED"
+
+    class BrokerConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def ensure_connection(self, max_retries):
+            assert max_retries == 0
+
+        def Producer(self):
+            return self
+
+    monkeypatch.setattr(main, "CELERY_ENABLED", True)
+    monkeypatch.setattr(main, "ASYNC_PROCESSING_THRESHOLD_MB", 0)
+    monkeypatch.setattr(celery_app, "connection_for_write", BrokerConnection)
+    published = []
+    monkeypatch.setattr(tasks.process_document_task, "apply_async", lambda **kwargs: published.append(kwargs))
+    queued_response = client.post(
+        "/api/documents/upload",
+        files=[("files", ("queued.pdf", b"pdf queued payload", "application/pdf"))],
+    )
+    assert queued_response.status_code == 200
+    queued = queued_response.json()["results"][0]
+    assert queued["status"] == "QUEUED"
+    assert len(published) == 1
+    assert next(item for item in client.get("/api/documents").json() if item["id"] == queued["id"])["status"] == "QUEUED"
+    with session_factory() as db:
+        queued_document = db.get(Document, queued["id"])
+        queued_job = db.get(ProcessingJob, queued_document.task_id)
+        assert queued_job.status == "QUEUED"
+        queued_document.status = "PROCESSING"
+        db.commit()
+    processing = next(item for item in client.get("/api/documents").json() if item["id"] == queued["id"])
+    assert processing["status"] == "PROCESSING"
+
+    monkeypatch.setattr(main, "CELERY_ENABLED", False)
+    monkeypatch.setattr(document_service, "extract_text", original_extract_text)
+    failed_response = client.post(
+        "/api/documents/upload",
+        files=[("files", ("bad.zip", b"not a supported document", "application/zip"))],
+    )
+    assert failed_response.status_code == 200
+    failed = failed_response.json()["results"][0]
+    assert failed["status"] == "FAILED"
+    assert failed["error"]["error_code"] == "UNSUPPORTED_FORMAT"
 
 
 def test_concurrent_uploads_are_persisted(api_client):

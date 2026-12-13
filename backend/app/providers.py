@@ -423,14 +423,24 @@ class GeminiProvider:
         response = self._request(
             lambda client: client.models.generate_content(
                 model=GEMINI_MODEL,
-                contents=f"Question: {question}\n\nEvidence:\n{context}\n\nGive a concise answer with citations.",
+                contents=(
+                    f"Question: {question}\n\nEvidence:\n{context}\n\n"
+                    "Write a clear, useful answer that synthesizes the evidence. Use natural language "
+                    "rather than copying source sentences. Cite each factual sentence or list item with "
+                    "the source label(s), for example [S1]. Use Markdown headings, lists, or tables only "
+                    "when they improve readability. If the evidence does not answer the question, say so "
+                    "clearly without guessing."
+                ),
                 config=genai_types.GenerateContentConfig(
                     temperature=0,
                     system_instruction=(
-                        "Answer only from supplied evidence. Format every answer line as "
-                        "'[S#] <verbatim text copied exactly from that source>'. Put the citation "
-                        "at the start of each line, do not paraphrase, and add no other prose. "
-                        "Cite only source labels present in the evidence."
+                        "You are an insurance-document assistant. Ground factual claims only in the "
+                        "provided evidence; do not invent facts or imply certainty beyond it. Answer "
+                        "the user's question directly in natural language and synthesize relevant facts "
+                        "instead of returning verbatim excerpts. Cite every factual sentence, list item, "
+                        "and table row with one or more exact [S#] labels from the evidence. Do not cite "
+                        "a source label that was not provided. If evidence is insufficient, state that "
+                        "plainly and identify what is missing."
                     ),
                 ),
             )

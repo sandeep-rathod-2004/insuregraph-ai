@@ -36,7 +36,7 @@ def test_live_gemini_rag_answer_is_citation_validated(live_gemini, monkeypatch):
         }],
     )
 
-    assert mode == "gemini_verbatim_evidence"
+    assert mode == "gemini_cited_answer"
     assert "[S1]" in answer
     assert live_gemini.usage_totals["total_tokens"] > 0
 
