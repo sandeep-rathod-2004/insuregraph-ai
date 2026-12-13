@@ -994,6 +994,52 @@ def test_named_document_summary_uses_all_chunks_with_valid_citations(api_client,
     assert payload["sources"][-1]["source_id"] == "S33"
 
 
+def test_chat_exposes_safe_citation_diagnostics_without_answer_text(api_client, monkeypatch, caplog):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+    from app import llm
+
+    class FakeGemini:
+        name = "gemini"
+        configured = True
+
+        def answer(self, _question, _context):
+            return "Synthetic private answer text without a citation."
+
+        def repair_answer(self, _question, _context, _previous_answer):
+            return "Synthetic private repaired text without a citation."
+
+        def general_answer(self, *_args):
+            pytest.fail("A document question must not use general knowledge.")
+
+    monkeypatch.setattr(llm, "provider", FakeGemini())
+    monkeypatch.setattr(main.retriever, "search", lambda *_args, **_kwargs: [{
+        "id": "diagnostic-chunk",
+        "document_id": "diagnostic-document",
+        "filename": "test-notes.pdf",
+        "chunk_index": 0,
+        "text": "Synthetic private evidence.",
+        "score": 0.9,
+    }])
+
+    response = client.post(
+        "/api/chat",
+        json={"question": "According to test-notes.pdf, what does the file say?", "answer_mode": "documents"},
+    )
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail["code"] == "ungrounded_provider_response"
+    assert detail["diagnostics"]["source_count"] == 1
+    assert detail["diagnostics"]["citation_ids_found"] == []
+    assert detail["diagnostics"]["unknown_citation_ids"] == []
+    assert detail["diagnostics"]["has_uncited_content_lines"] is True
+    assert detail["diagnostics"]["response_empty"] is False
+    assert "Synthetic private answer text" not in response.text
+    assert "Synthetic private repaired text" not in response.text
+    assert "Synthetic private answer text" not in caplog.text
+    assert "Synthetic private repaired text" not in caplog.text
+
+
 def test_chat_retrieval_never_uses_another_users_document_chunks(api_client, monkeypatch):
     client, session_factory, _engine, main, auth, _providers = api_client
     monkeypatch.setattr(main, "AUTH_ENABLED", True)

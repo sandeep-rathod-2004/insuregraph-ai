@@ -54,6 +54,36 @@ def test_live_gemini_general_answer_has_no_document_citations(live_gemini, monke
     assert live_gemini.usage_totals["total_tokens"] > 0
 
 
+def test_live_gemini_answers_the_reported_document_question_with_synthetic_evidence(live_gemini, monkeypatch):
+    import app.llm as llm_module
+
+    monkeypatch.setattr(llm_module, "provider", live_gemini)
+    answer, mode = generate_answer(
+        (
+            "According to Gen AI Notes.pdf, explain Retrieval-Augmented Generation (RAG). "
+            "Include the key steps and an example mentioned in the document."
+        ),
+        [{
+            "id": "live-rag-chunk-16",
+            "document_id": "live-rag-document",
+            "filename": "Gen AI Notes.pdf",
+            "chunk_index": 16,
+            "text": (
+                "Retrieval-Augmented Generation (RAG) combines retrieval with text generation. "
+                "The key steps are indexing a knowledge source, retrieving relevant passages, "
+                "adding them to the prompt, and generating an answer grounded in the evidence. "
+                "For example, retrieve a policy passage before answering a coverage question."
+            ),
+            "score": 1.0,
+        }],
+        require_provider=True,
+    )
+
+    assert mode == "gemini_cited_answer"
+    assert "[S1]" in answer
+    assert live_gemini.usage_totals["total_tokens"] > 0
+
+
 def test_live_gemini_structured_extraction_has_source_evidence(live_gemini, monkeypatch):
     import app.llm as llm_module
 

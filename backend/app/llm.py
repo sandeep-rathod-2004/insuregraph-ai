@@ -1,3 +1,4 @@
+import logging
 import re
 from typing import Any
 
@@ -7,6 +8,8 @@ from .config import RAG_MAX_CONTEXT_CHARS
 from .knowledge_graph import RELATION_CUES, extract_entities, extract_explicit_relationships
 from .models import ExtractedRecord
 from .providers import ProviderError, ProviderNotConfigured, provider
+
+logger = logging.getLogger("insuregraph.llm")
 
 
 INSUFFICIENT_EVIDENCE_ANSWER = (
@@ -157,31 +160,219 @@ def _format_context(
     return "\n\n".join(blocks), sources
 
 
-def _has_supported_citations(answer: str, sources: dict[str, dict[str, Any]]) -> bool:
-    lines = answer.splitlines()
-    cited_content = False
-    in_code_block = False
+def _citation_validation(answer: str | None, sources: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    text = answer if isinstance(answer, str) else ""
+    response_empty = not text.strip()
     citation_pattern = re.compile(r"\[(S\d+)\]")
     table_separator = re.compile(r"^\|?[\s:|-]+\|?$")
+    list_marker = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+    heading = re.compile(r"^(?:#{1,6}\s|(?:\*\*[^*]+\*\*:?)\s*$)")
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    current_kind: str | None = None
+    in_code_block = False
+
+    def flush_block() -> None:
+        nonlocal current, current_kind
+        if current:
+            blocks.append(current)
+        current = []
+        current_kind = None
+
+    lines = text.splitlines()
     for index, raw_line in enumerate(lines):
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("```"):
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            flush_block()
             in_code_block = not in_code_block
             continue
-        if in_code_block or re.match(r"^#{1,6}\s", line) or table_separator.fullmatch(line):
+        if in_code_block:
             continue
-        if line.startswith("|") and index + 1 < len(lines) and table_separator.fullmatch(lines[index + 1].strip()):
+        if not stripped:
+            flush_block()
             continue
+        if heading.match(stripped) or table_separator.fullmatch(stripped):
+            flush_block()
+            continue
+        if stripped.startswith("|"):
+            if (
+                index + 1 < len(lines)
+                and table_separator.fullmatch(lines[index + 1].strip())
+            ):
+                flush_block()
+                continue
+            flush_block()
+            blocks.append([line])
+            continue
+        if list_marker.match(line):
+            flush_block()
+            current = [line]
+            current_kind = "list"
+            continue
+        if current_kind == "list" and line[:1].isspace():
+            current.append(line)
+            continue
+        if current_kind == "list":
+            flush_block()
+        current.append(line)
+        current_kind = "paragraph"
+    flush_block()
 
-        citation_ids = citation_pattern.findall(line)
-        if not citation_ids or any(citation_id not in sources for citation_id in citation_ids):
-            return False
-        if not _normalized(citation_pattern.sub("", line)):
-            return False
-        cited_content = True
-    return cited_content and not in_code_block
+    citation_ids_found: set[str] = set()
+    unknown_citation_ids: set[str] = set()
+    uncited_content_line_count = 0
+    cited_content = False
+    for block in blocks:
+        block_text = "\n".join(block)
+        block_citations = set(citation_pattern.findall(block_text))
+        citation_ids_found.update(block_citations)
+        unknown_citation_ids.update(block_citations.difference(sources))
+        content_lines = []
+        block_uncited_sentence_count = 0
+        for line in block:
+            without_citations = citation_pattern.sub("", line)
+            without_citations = list_marker.sub("", without_citations)
+            without_citations = re.sub(r"^\s*>\s?", "", without_citations)
+            if _normalized(without_citations.replace("|", " ")):
+                content_lines.append(line)
+        for index, line in enumerate(block):
+            if citation_pattern.search(line):
+                continue
+            without_citations = list_marker.sub("", line)
+            without_citations = re.sub(r"^\s*>\s?", "", without_citations)
+            if not _normalized(without_citations.replace("|", " ")):
+                continue
+            next_line_has_only_citation = False
+            if index + 1 < len(block):
+                next_line = block[index + 1]
+                next_citations = citation_pattern.findall(next_line)
+                next_content = citation_pattern.sub("", next_line)
+                next_content = list_marker.sub("", next_content)
+                next_content = re.sub(r"^\s*>\s?", "", next_content)
+                next_line_has_only_citation = bool(next_citations) and not _normalized(
+                    next_content.replace("|", " ")
+                )
+            if (
+                re.search(r"[.!?][\"')\]]*\s*$", without_citations)
+                and not next_line_has_only_citation
+            ):
+                block_uncited_sentence_count += 1
+        if not content_lines:
+            continue
+        if block_citations.intersection(sources):
+            cited_content = True
+            uncited_content_line_count += block_uncited_sentence_count
+        else:
+            uncited_content_line_count += len(content_lines)
+
+    citation_ids = sorted(citation_ids_found, key=lambda value: int(value[1:]))
+    unknown_ids = sorted(unknown_citation_ids, key=lambda value: int(value[1:]))
+    diagnostics = {
+        "source_count": len(sources),
+        "citation_ids_found": citation_ids,
+        "unknown_citation_ids": unknown_ids,
+        "has_uncited_content_lines": uncited_content_line_count > 0,
+        "uncited_content_line_count": uncited_content_line_count,
+        "response_empty": response_empty,
+        "valid": (
+            not response_empty
+            and cited_content
+            and not unknown_ids
+            and uncited_content_line_count == 0
+            and not in_code_block
+        ),
+    }
+    return diagnostics
+
+
+def _log_citation_diagnostics(
+    event: str,
+    diagnostics: dict[str, Any],
+    *,
+    repair_attempted: bool,
+    repair_succeeded: bool,
+) -> None:
+    logger.warning(
+        "Citation validation %s: source_count=%d citation_ids_found=%s "
+        "unknown_citation_ids=%s has_uncited_content_lines=%s "
+        "uncited_content_line_count=%d response_empty=%s repair_attempted=%s "
+        "repair_succeeded=%s",
+        event,
+        diagnostics["source_count"],
+        diagnostics["citation_ids_found"],
+        diagnostics["unknown_citation_ids"],
+        diagnostics["has_uncited_content_lines"],
+        diagnostics["uncited_content_line_count"],
+        diagnostics["response_empty"],
+        repair_attempted,
+        repair_succeeded,
+    )
+
+
+def _citation_error_metadata(
+    diagnostics: dict[str, Any],
+    *,
+    repair_attempted: bool,
+    repair_succeeded: bool = False,
+    repair_error_code: str | None = None,
+) -> dict[str, Any]:
+    metadata = {
+        key: value
+        for key, value in diagnostics.items()
+        if key != "valid"
+    }
+    metadata.update({
+        "repair_attempted": repair_attempted,
+        "repair_succeeded": repair_succeeded,
+    })
+    if repair_error_code:
+        metadata["repair_error_code"] = repair_error_code
+    return metadata
+
+
+def _repair_gemini_citations(
+    question: str,
+    context: str,
+    response: str,
+    sources: dict[str, dict[str, Any]],
+    initial_diagnostics: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
+    repair_method = getattr(provider, "repair_answer", None)
+    if not callable(repair_method):
+        return None
+    try:
+        repaired = repair_method(question, context, response)
+    except ProviderError as exc:
+        metadata = _citation_error_metadata(
+            initial_diagnostics,
+            repair_attempted=True,
+            repair_error_code=exc.code,
+        )
+        if exc.metadata.get("response_empty") is True:
+            metadata["repair_response_empty"] = True
+        _log_citation_diagnostics(
+            "repair_failed",
+            initial_diagnostics,
+            repair_attempted=True,
+            repair_succeeded=False,
+        )
+        raise ProviderError(
+            "citation_repair_failed",
+            "Gemini could not repair the answer's source citations.",
+            exc.retryable,
+            metadata,
+        ) from exc
+    repaired_diagnostics = _citation_validation(repaired, sources)
+    if repaired_diagnostics["valid"]:
+        _log_citation_diagnostics(
+            "repaired",
+            repaired_diagnostics,
+            repair_attempted=True,
+            repair_succeeded=True,
+        )
+        return repaired, repaired_diagnostics
+    return repaired, repaired_diagnostics
 
 
 def is_document_specific_question(question: str) -> bool:
@@ -242,14 +433,63 @@ def generate_answer(
             key_name = "GEMINI_API_KEY" if provider.name == "gemini" else "OPENAI_API_KEY"
             raise ProviderNotConfigured(provider.name.title(), key_name)
         return local_answer(question, list(sources.values())), "local_extractive_provider_not_configured"
-    response = provider.answer(question, context)
-    if _INSUFFICIENT_EVIDENCE_MARKER.fullmatch(response):
+    try:
+        response = provider.answer(question, context)
+    except ProviderError as exc:
+        if provider.name != "gemini" or exc.code != "empty_provider_response" or not require_provider:
+            raise
+        response = ""
+    if isinstance(response, str) and _INSUFFICIENT_EVIDENCE_MARKER.fullmatch(response):
         return INSUFFICIENT_EVIDENCE_ANSWER, "insufficient_context"
-    if not _has_supported_citations(response, sources):
+    diagnostics = _citation_validation(response, sources)
+    if not diagnostics["valid"]:
+        _log_citation_diagnostics(
+            "rejected",
+            diagnostics,
+            repair_attempted=False,
+            repair_succeeded=False,
+        )
         if require_provider:
+            if provider.name == "gemini":
+                repaired_result = _repair_gemini_citations(
+                    question,
+                    context,
+                    response if isinstance(response, str) else "",
+                    sources,
+                    diagnostics,
+                )
+                if repaired_result is not None:
+                    repaired, repaired_diagnostics = repaired_result
+                    if _INSUFFICIENT_EVIDENCE_MARKER.fullmatch(repaired):
+                        return INSUFFICIENT_EVIDENCE_ANSWER, "insufficient_context"
+                    if repaired_diagnostics["valid"]:
+                        return repaired, f"{provider.name}_cited_answer"
+                    _log_citation_diagnostics(
+                        "repair_rejected",
+                        repaired_diagnostics,
+                        repair_attempted=True,
+                        repair_succeeded=False,
+                    )
+                    metadata = _citation_error_metadata(
+                        repaired_diagnostics,
+                        repair_attempted=True,
+                    )
+                    metadata["initial_diagnostics"] = _citation_error_metadata(
+                        diagnostics,
+                        repair_attempted=False,
+                    )
+                    raise ProviderError(
+                        "ungrounded_provider_response",
+                        "Gemini response did not contain valid citations after one repair attempt.",
+                        metadata=metadata,
+                    )
             raise ProviderError(
                 "ungrounded_provider_response",
                 f"{provider.name.title()} response did not contain valid citations to retrieved sources.",
+                metadata=_citation_error_metadata(
+                    diagnostics,
+                    repair_attempted=False,
+                ),
             )
         return local_answer(question, list(sources.values())), "local_extractive_grounding_fallback"
     return response, f"{provider.name}_cited_answer"

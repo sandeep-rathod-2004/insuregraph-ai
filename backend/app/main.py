@@ -975,7 +975,10 @@ def chat(req: ChatRequest, user: User | None = Depends(current_user), db: Sessio
                 answer, mode = INSUFFICIENT_EVIDENCE_ANSWER, "insufficient_context"
     except ProviderError as exc:
         db.rollback()
-        raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)})
+        detail: dict[str, object] = {"code": exc.code, "message": str(exc)}
+        if exc.metadata:
+            detail["diagnostics"] = exc.metadata
+        raise HTTPException(status_code=503, detail=detail)
     answer_type = _chat_answer_type(mode)
     sources = [
         {

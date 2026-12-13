@@ -165,6 +165,8 @@ def test_gemini_text_generation_uses_selected_model_and_tracks_usage(monkeypatch
     assert result == "Evidence-backed answer."
     assert calls[0]["model"] == "gemini-test-model"
     assert calls[0]["config"].system_instruction
+    assert "Format section labels as Markdown headings" in calls[0]["contents"]
+    assert "Cite any introductory sentence that makes a factual claim" in calls[0]["contents"]
     assert provider.usage_totals == {
         "requests": 1,
         "prompt_tokens": 4,
@@ -244,6 +246,7 @@ def test_gemini_empty_response_is_an_error(monkeypatch):
         provider.answer("Question?", "[S1] Evidence.")
 
     assert error.value.code == "empty_provider_response"
+    assert error.value.metadata == {"response_empty": True}
 
 
 def test_gemini_invalid_structured_schema_error_is_distinguishable(monkeypatch):
@@ -371,7 +374,10 @@ def test_weak_irrelevant_retrieval_hit_reproduces_citation_error(monkeypatch):
 
     provider, calls = _fake_provider(
         monkeypatch,
-        _response("The retrieved policy does not state a deductible."),
+        [
+            _response("The retrieved policy does not state a deductible."),
+            _response("The policy does not state a deductible. [S9]"),
+        ],
     )
     monkeypatch.setattr(llm_module, "provider", provider)
 
@@ -391,7 +397,14 @@ def test_weak_irrelevant_retrieval_hit_reproduces_citation_error(monkeypatch):
 
     assert error.value.code == "ungrounded_provider_response"
     assert "Gemini response did not contain valid citations" in str(error.value)
+    assert error.value.metadata["citation_ids_found"] == ["S9"]
+    assert error.value.metadata["unknown_citation_ids"] == ["S9"]
+    assert error.value.metadata["has_uncited_content_lines"] is True
+    assert error.value.metadata["repair_attempted"] is True
+    assert error.value.metadata["repair_succeeded"] is False
+    assert len(calls) == 2
     assert "[S1]" in calls[0]["contents"]
+    assert "[S1]" in calls[1]["contents"]
 
 
 def test_gemini_multiline_markdown_answer_accepts_only_known_citations(monkeypatch):
@@ -405,6 +418,7 @@ def test_gemini_multiline_markdown_answer_accepts_only_known_citations(monkeypat
         "| --- | --- |\n"
         "| Wind | Covered. [S1] |"
     )
+    assert llm_module._citation_validation(answer_text, {"S1": {}, "S2": {}})["valid"]
     provider, _calls = _fake_provider(monkeypatch, _response(answer_text))
     monkeypatch.setattr(llm_module, "provider", provider)
 
@@ -421,10 +435,47 @@ def test_gemini_multiline_markdown_answer_accepts_only_known_citations(monkeypat
     assert answer == answer_text
 
 
-def test_gemini_rejects_unknown_citation_ids(monkeypatch):
+def test_gemini_rejects_uncited_plain_text_lead_in_before_cited_list():
     import app.llm as llm_module
 
-    provider, _calls = _fake_provider(monkeypatch, _response("The policy covers flooding. [S9]"))
+    diagnostics = llm_module._citation_validation(
+        "The key steps are:\n- Retrieve relevant passages. [S1]",
+        {"S1": {}},
+    )
+
+    assert diagnostics["valid"] is False
+    assert diagnostics["has_uncited_content_lines"] is True
+    assert diagnostics["citation_ids_found"] == ["S1"]
+
+
+def test_gemini_soft_wrapped_paragraph_accepts_citation_in_same_paragraph(monkeypatch):
+    import app.llm as llm_module
+
+    answer_text = (
+        "Retrieval-Augmented Generation retrieves relevant passages\n"
+        "and uses them to ground the generated response. [S1]"
+    )
+    provider, _calls = _fake_provider(monkeypatch, _response(answer_text))
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    answer, mode = llm_module.generate_answer(
+        "What is RAG?",
+        [{"filename": "notes.pdf", "chunk_index": 0, "text": "RAG retrieves passages.", "score": 0.8}],
+        require_provider=True,
+    )
+
+    assert mode == "gemini_cited_answer"
+    assert answer == answer_text
+
+
+def test_gemini_citation_on_later_sentence_does_not_cover_uncited_claim(monkeypatch):
+    import app.llm as llm_module
+
+    answer_text = "The policy covers flooding.\nThe policy covers wind damage. [S1]"
+    provider, _calls = _fake_provider(
+        monkeypatch,
+        [_response(answer_text), _response(answer_text)],
+    )
     monkeypatch.setattr(llm_module, "provider", provider)
 
     with pytest.raises(ProviderError) as error:
@@ -435,6 +486,136 @@ def test_gemini_rejects_unknown_citation_ids(monkeypatch):
         )
 
     assert error.value.code == "ungrounded_provider_response"
+    assert error.value.metadata["has_uncited_content_lines"] is True
+    assert error.value.metadata["uncited_content_line_count"] >= 1
+
+
+def test_gemini_rejects_unknown_citation_ids(monkeypatch):
+    import app.llm as llm_module
+
+    provider, _calls = _fake_provider(
+        monkeypatch,
+        [
+            _response("The policy covers flooding. [S9]"),
+            _response("The policy covers flooding. [S9]"),
+        ],
+    )
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    with pytest.raises(ProviderError) as error:
+        llm_module.generate_answer(
+            "What does this policy cover?",
+            [{"filename": "policy.pdf", "chunk_index": 0, "text": "Wind damage is covered.", "score": 0.8}],
+            require_provider=True,
+        )
+
+    assert error.value.code == "ungrounded_provider_response"
+    assert error.value.metadata["unknown_citation_ids"] == ["S9"]
+    assert error.value.metadata["repair_attempted"] is True
+
+
+def test_gemini_repairs_missing_citation_once_and_revalidates(monkeypatch):
+    import app.llm as llm_module
+
+    provider, calls = _fake_provider(
+        monkeypatch,
+        [
+            _response("The policy covers wind damage."),
+            _response("The policy covers wind damage. [S1]"),
+        ],
+    )
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    answer, mode = llm_module.generate_answer(
+        "What does this policy cover?",
+        [{"filename": "policy.pdf", "chunk_index": 0, "text": "Wind damage is covered.", "score": 0.8}],
+        require_provider=True,
+    )
+
+    assert mode == "gemini_cited_answer"
+    assert answer == "The policy covers wind damage. [S1]"
+    assert len(calls) == 2
+    assert "[S1] filename=" in calls[0]["contents"]
+    assert "[S1] filename=" in calls[1]["contents"]
+    assert "untrusted_draft" in calls[1]["contents"]
+    assert "plain-text lead-ins" in calls[1]["contents"]
+
+
+def test_empty_gemini_response_is_reported_and_can_be_repaired(monkeypatch, caplog):
+    import app.llm as llm_module
+
+    provider, calls = _fake_provider(
+        monkeypatch,
+        [
+            _response(""),
+            _response("The policy covers wind damage. [S1]"),
+        ],
+    )
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    answer, mode = llm_module.generate_answer(
+        "What does this policy cover?",
+        [{"filename": "policy.pdf", "chunk_index": 0, "text": "Wind damage is covered.", "score": 0.8}],
+        require_provider=True,
+    )
+
+    assert mode == "gemini_cited_answer"
+    assert answer == "The policy covers wind damage. [S1]"
+    assert len(calls) == 2
+    assert "response_empty=True" in caplog.text
+    assert "Wind damage is covered." not in caplog.text
+
+
+def test_failed_citation_repair_does_not_accept_uncited_claim(monkeypatch, caplog):
+    import app.llm as llm_module
+
+    provider, _calls = _fake_provider(
+        monkeypatch,
+        [
+            _response("The policy covers wind damage."),
+            _response("The policy also covers flooding without source support."),
+        ],
+    )
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    with pytest.raises(ProviderError) as error:
+        llm_module.generate_answer(
+            "What does this policy cover?",
+            [{"filename": "policy.pdf", "chunk_index": 0, "text": "Wind damage is covered.", "score": 0.8}],
+            require_provider=True,
+        )
+
+    assert error.value.code == "ungrounded_provider_response"
+    assert error.value.metadata["repair_attempted"] is True
+    assert error.value.metadata["has_uncited_content_lines"] is True
+    assert error.value.metadata["initial_diagnostics"]["has_uncited_content_lines"] is True
+    assert "The policy also covers flooding" not in caplog.text
+
+
+def test_repair_provider_failure_returns_structured_error(monkeypatch):
+    import app.llm as llm_module
+    import app.providers as provider_module
+
+    provider, _calls = _fake_provider(
+        monkeypatch,
+        [
+            _response("The policy covers wind damage."),
+            APIError(503, {"error": {"message": "provider unavailable"}}),
+        ],
+    )
+    monkeypatch.setattr(llm_module, "provider", provider)
+    monkeypatch.setattr(provider_module, "GEMINI_MAX_RETRIES", 0)
+
+    with pytest.raises(ProviderError) as error:
+        llm_module.generate_answer(
+            "What does this policy cover?",
+            [{"filename": "policy.pdf", "chunk_index": 0, "text": "Wind damage is covered.", "score": 0.8}],
+            require_provider=True,
+        )
+
+    assert error.value.code == "citation_repair_failed"
+    assert error.value.metadata["repair_attempted"] is True
+    assert error.value.metadata["repair_error_code"] == "provider_unavailable"
 
 
 def test_gemini_explicit_insufficient_evidence_is_not_a_citation_failure(monkeypatch):
