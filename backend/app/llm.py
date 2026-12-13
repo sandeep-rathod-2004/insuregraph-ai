@@ -9,6 +9,46 @@ from .models import ExtractedRecord
 from .providers import ProviderError, ProviderNotConfigured, provider
 
 
+INSUFFICIENT_EVIDENCE_ANSWER = (
+    "The uploaded documents do not contain sufficient relevant information to answer this question."
+)
+_INSUFFICIENT_EVIDENCE_MARKER = re.compile(
+    r"^\s*INSUFFICIENT_EVIDENCE(?:\s*:\s*.*)?$",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_DOCUMENT_REFERENCE_PATTERNS = (
+    re.compile(
+        r"\b(?:my|this|that|the|uploaded|attached|above)\s+"
+        r"(?:insurance\s+)?(?:policy|claim|coverage|premium|deductible|"
+        r"exclusion|limit|beneficiary|endorsement|certificate|document|file)s?\b",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:according to|based on|from|in)\s+(?:(?:my|the|this|these|those|"
+        r"uploaded|attached)\s+)?(?:documents?|files?|policies?|claims?|"
+        r"coverage|insurance papers?)\b",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:CLM|POL|CLAIM|POLICY)[-:# ]+[A-Z0-9][A-Z0-9-]*\b", flags=re.IGNORECASE),
+)
+_GENERAL_INSURANCE_CONCEPT = re.compile(
+    r"^\s*(?:"
+    r"(?:what\s+is|what's|define|explain)\s+(?:(?:a|an|the)\s+)?"
+    r"|how\s+(?:does|do)\s+(?:(?:a|an|the)\s+)?"
+    r")"
+    r"(?:insurance\s+)?(?:policy|claim|coverage|premium|deductible|exclusion|"
+    r"beneficiary|endorsement)\b"
+    r"(?:.{0,80}\b(?:work|mean|means|function|operate)\b)?\s*\??\s*$",
+    flags=re.IGNORECASE,
+)
+_INSURANCE_FACT_QUESTION = re.compile(
+    r"\b(?:what|which|who|when|where|how\s+much|does|is|was|are|has|have)\b"
+    r".{0,120}\b(?:claim|policy|coverage|premium|deductible|exclusion|limit|"
+    r"beneficiary|endorsement|insurer|effective date|expiration date)\b",
+    flags=re.IGNORECASE,
+)
+
+
 class FaithfulnessJudge(BaseModel):
     faithfulness_score: int = Field(ge=1, le=5)
     relevance_score: int = Field(ge=1, le=5)
@@ -139,6 +179,29 @@ def _has_supported_citations(answer: str, sources: dict[str, dict[str, Any]]) ->
     return cited_content and not in_code_block
 
 
+def is_document_specific_question(question: str) -> bool:
+    if any(pattern.search(question) for pattern in _DOCUMENT_REFERENCE_PATTERNS):
+        return True
+    if _GENERAL_INSURANCE_CONCEPT.search(question):
+        return False
+    return bool(_INSURANCE_FACT_QUESTION.search(question))
+
+
+def generate_general_answer(question: str) -> tuple[str, str]:
+    if not provider.configured:
+        key_name = "GEMINI_API_KEY" if provider.name == "gemini" else "OPENAI_API_KEY"
+        raise ProviderNotConfigured(provider.name.title(), key_name)
+    response = provider.general_answer(question).strip()
+    if not response:
+        raise ProviderError("empty_provider_response", f"{provider.name.title()} returned an empty answer.")
+    if re.search(r"\[S\d+\]", response):
+        raise ProviderError(
+            "unsupported_general_citation",
+            "General AI responses cannot cite uploaded-document sources.",
+        )
+    return response, "general_ai"
+
+
 def generate_answer(
     question: str,
     contexts: list[dict[str, Any]],
@@ -175,6 +238,8 @@ def generate_answer(
             raise ProviderNotConfigured(provider.name.title(), key_name)
         return local_answer(question, list(sources.values())), "local_extractive_provider_not_configured"
     response = provider.answer(question, context)
+    if _INSUFFICIENT_EVIDENCE_MARKER.fullmatch(response):
+        return INSUFFICIENT_EVIDENCE_ANSWER, "insufficient_context"
     if not _has_supported_citations(response, sources):
         if require_provider:
             raise ProviderError(

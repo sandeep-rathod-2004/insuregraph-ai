@@ -7,6 +7,7 @@ Copy `backend/.env.example` to `backend/.env`; keep the latter out of version co
 | `AI_PROVIDER` | Select `gemini` (default) or `openai`; other values fail at startup |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Gemini Developer API credential and model; default model is `gemini-3.5-flash-lite` |
 | `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES` | Gemini request timeout and bounded retry count |
+| `CHAT_MIN_RELEVANCE_SCORE` | Minimum retrieval relevance for treating a chat result as document evidence (0–1; default `0.18`) |
 | `DATABASE_URL` | SQLAlchemy URL; PostgreSQL uses `postgresql+psycopg://...`, local default is SQLite |
 | `DATABASE_AUTO_CREATE` | Development-only SQLite schema creation; use Alembic for PostgreSQL |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | Backend provider secret and model |

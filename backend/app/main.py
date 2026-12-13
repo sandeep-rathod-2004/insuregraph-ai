@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from .auth import current_user, ensure_auth_configuration, hash_password, issue_token, verify_password
 from .config import (
-    APP_NAME, ASYNC_PROCESSING_THRESHOLD_MB, AUTH_ENABLED, CELERY_ENABLED,
+    APP_NAME, ASYNC_PROCESSING_THRESHOLD_MB, AUTH_ENABLED, CHAT_MIN_RELEVANCE_SCORE, CELERY_ENABLED,
     CORS_ORIGINS, DATABASE_AUTO_CREATE, DATABASE_URL, MAX_UPLOAD_FILES,
     MAX_UPLOAD_MB, MAX_UPLOAD_REQUEST_MB, REDIS_URL,
     RATE_LIMIT_PER_MINUTE, JWT_EXPIRE_MINUTES,
@@ -40,7 +40,14 @@ from .document_service import chunks_for_owner, document_to_dict
 from .graph_store import restore_graph
 from .ingestion import ExtractionError
 from .knowledge_graph import add_document_graph, shortest_path, traverse
-from .llm import generate_answer, generate_structured_extract, judge_answer
+from .llm import (
+    INSUFFICIENT_EVIDENCE_ANSWER,
+    generate_answer,
+    generate_general_answer,
+    generate_structured_extract,
+    is_document_specific_question,
+    judge_answer,
+)
 from .models import (
     ChatConversationCreate, ChatConversationRename, ChatRequest, EvaluationRequest,
     GoldenExampleInput, GraphQuery, HumanEvaluationRequest, LoginRequest,
@@ -274,6 +281,25 @@ def _get_chat_conversation(
 def _conversation_title(question: str) -> str:
     normalized = " ".join(question.split())
     return normalized[:117] + "..." if len(normalized) > 120 else normalized or "New chat"
+
+
+def _chat_answer_type(generation_mode: str) -> str:
+    if generation_mode == "general_ai":
+        return "general_ai"
+    if generation_mode == "insufficient_context":
+        return "insufficient_context"
+    if generation_mode.endswith("_cited_answer"):
+        return "document_grounded"
+    return "legacy_unclassified"
+
+
+def _chat_answer_label(answer_type: str) -> str:
+    return {
+        "document_grounded": "Grounded in uploaded documents",
+        "general_ai": "General AI — not verified against uploaded documents.",
+        "insufficient_context": "Uploaded documents do not contain sufficient evidence.",
+        "legacy_unclassified": "Earlier answer — source status unavailable.",
+    }.get(answer_type, "Earlier answer — source status unavailable.")
 
 
 def _get_document(db: Session, document_id: str, user: User | None) -> Document:
@@ -791,6 +817,7 @@ def get_chat_conversation_messages(
     ).all()
     messages = []
     for turn in turns:
+        answer_type = _chat_answer_type(turn.generation_mode)
         messages.extend([
             {
                 "id": f"{turn.id}:user",
@@ -805,6 +832,8 @@ def get_chat_conversation_messages(
                 "role": "assistant",
                 "content": turn.answer,
                 "generation_mode": turn.generation_mode,
+                "answer_type": answer_type,
+                "answer_label": _chat_answer_label(answer_type),
                 "sources": turn.sources,
                 "created_at": turn.created_at,
             },
@@ -854,23 +883,41 @@ def chat(req: ChatRequest, user: User | None = Depends(current_user), db: Sessio
     if not req.conversation_id:
         db.add(conversation)
         db.flush()
-    chunks = chunks_for_owner(db, user.id if user else None, req.document_ids)
-    chunks = retriever.search(
-        req.question, req.top_k, chunks=chunks, document_ids=req.document_ids,
-        owner_id=user.id if user else "public",
-    )
-    answer_chunks = [chunk for chunk in chunks if chunk.get("score", 0.0) >= req.min_score]
+    answer_chunks = []
     try:
-        answer, mode = generate_answer(
-            req.question,
-            answer_chunks,
-            req.min_score,
-            req.max_context_chars,
-            require_provider=True,
+        use_general_knowledge = req.answer_mode == "general" or (
+            req.answer_mode == "auto" and not is_document_specific_question(req.question)
         )
+        if use_general_knowledge:
+            answer, mode = generate_general_answer(req.question)
+        else:
+            chunks = chunks_for_owner(db, user.id if user else None, req.document_ids)
+            chunks = retriever.search(
+                req.question,
+                req.top_k,
+                chunks=chunks,
+                document_ids=req.document_ids,
+                owner_id=user.id if user else "public",
+            )
+            effective_min_score = max(req.min_score, CHAT_MIN_RELEVANCE_SCORE)
+            answer_chunks = [
+                chunk for chunk in chunks
+                if chunk.get("score", 0.0) >= effective_min_score
+            ]
+            if answer_chunks:
+                answer, mode = generate_answer(
+                    req.question,
+                    answer_chunks,
+                    effective_min_score,
+                    req.max_context_chars,
+                    require_provider=True,
+                )
+            else:
+                answer, mode = INSUFFICIENT_EVIDENCE_ANSWER, "insufficient_context"
     except ProviderError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)})
+    answer_type = _chat_answer_type(mode)
     sources = [
         {
             "source_id": f"S{index}",
@@ -882,7 +929,7 @@ def chat(req: ChatRequest, user: User | None = Depends(current_user), db: Sessio
             "score": chunk.get("score"),
         }
         for index, chunk in enumerate(answer_chunks, start=1)
-    ]
+    ] if answer_type == "document_grounded" else []
     message = ChatMessage(
         id=str(uuid4()),
         owner_id=conversation.owner_id,
@@ -903,6 +950,8 @@ def chat(req: ChatRequest, user: User | None = Depends(current_user), db: Sessio
         "id": message.id,
         "answer": answer,
         "generation_mode": mode,
+        "answer_type": answer_type,
+        "answer_label": _chat_answer_label(answer_type),
         "sources": sources,
         "conversation_id": conversation.id,
         "conversation_title": conversation.title,
@@ -915,9 +964,20 @@ def chat_history(user: User | None = Depends(current_user), db: Session = Depend
     statement = select(ChatMessage).order_by(ChatMessage.created_at.desc()).limit(100)
     if AUTH_ENABLED:
         statement = statement.where(ChatMessage.owner_id == (user.id if user else None))
+    history = db.scalars(statement).all()
     return [
-        {"id": item.id, "conversation_id": item.conversation_id, "question": item.question, "answer": item.answer, "generation_mode": item.generation_mode, "sources": item.sources, "created_at": item.created_at}
-        for item in db.scalars(statement).all()
+        {
+            "id": item.id,
+            "conversation_id": item.conversation_id,
+            "question": item.question,
+            "answer": item.answer,
+            "generation_mode": item.generation_mode,
+            "answer_type": _chat_answer_type(item.generation_mode),
+            "answer_label": _chat_answer_label(_chat_answer_type(item.generation_mode)),
+            "sources": item.sources,
+            "created_at": item.created_at,
+        }
+        for item in history
     ]
 
 

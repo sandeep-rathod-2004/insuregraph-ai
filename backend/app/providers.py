@@ -46,6 +46,8 @@ class AIProvider(Protocol):
 
     def answer(self, question: str, context: str) -> str: ...
 
+    def general_answer(self, question: str) -> str: ...
+
     def structured(self, prompt: str, schema: type[BaseModel]) -> BaseModel: ...
 
 
@@ -188,14 +190,50 @@ class OpenAIProvider:
             model=OPENAI_MODEL,
             temperature=0,
             messages=[
-                {"role": "system", "content": "Answer only from supplied evidence. If it does not support an answer, state that explicitly. Cite only source labels present in the evidence."},
-                {"role": "user", "content": f"Question: {question}\n\nEvidence:\n{context}\n\nGive a concise answer with citations."},
+                {
+                    "role": "system",
+                    "content": (
+                        "Answer only from supplied evidence. Cite only source labels present in the "
+                        "evidence. If evidence is insufficient, respond exactly with "
+                        "INSUFFICIENT_EVIDENCE and no citations."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Question: {question}\n\nEvidence:\n{context}\n\n"
+                        "Give a concise answer with citations. If the evidence is insufficient, respond "
+                        "exactly with INSUFFICIENT_EVIDENCE and no citations."
+                    ),
+                },
             ],
         ))
         self._record_usage(response)
         content = response.choices[0].message.content
         if not content or not content.strip():
             raise ProviderError("empty_provider_response", "OpenAI returned an empty answer.")
+        return content.strip()
+
+    def general_answer(self, question: str) -> str:
+        response = self._request(lambda client: client.chat.completions.create(
+            model=OPENAI_MODEL,
+            temperature=0,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Answer the user's general question using general knowledge. You have not read "
+                        "their uploaded documents. Do not claim that a response is verified against a "
+                        "policy, claim, or uploaded file. Do not invent document citations such as [S1]."
+                    ),
+                },
+                {"role": "user", "content": question},
+            ],
+        ))
+        self._record_usage(response)
+        content = response.choices[0].message.content
+        if not content or not content.strip():
+            raise ProviderError("empty_provider_response", "OpenAI returned an empty general answer.")
         return content.strip()
 
     def structured(self, prompt: str, schema: type[BaseModel]) -> BaseModel:
@@ -428,8 +466,8 @@ class GeminiProvider:
                     "Write a clear, useful answer that synthesizes the evidence. Use natural language "
                     "rather than copying source sentences. Cite each factual sentence or list item with "
                     "the source label(s), for example [S1]. Use Markdown headings, lists, or tables only "
-                    "when they improve readability. If the evidence does not answer the question, say so "
-                    "clearly without guessing."
+                    "when they improve readability. If the evidence does not answer the question, respond "
+                    "exactly with INSUFFICIENT_EVIDENCE and no citations. Do not guess or use general knowledge."
                 ),
                 config=genai_types.GenerateContentConfig(
                     temperature=0,
@@ -439,8 +477,8 @@ class GeminiProvider:
                         "the user's question directly in natural language and synthesize relevant facts "
                         "instead of returning verbatim excerpts. Cite every factual sentence, list item, "
                         "and table row with one or more exact [S#] labels from the evidence. Do not cite "
-                        "a source label that was not provided. If evidence is insufficient, state that "
-                        "plainly and identify what is missing."
+                        "a source label that was not provided. If evidence is insufficient, respond "
+                        "exactly with INSUFFICIENT_EVIDENCE and no citations. Do not use general knowledge."
                     ),
                 ),
             )
@@ -449,6 +487,27 @@ class GeminiProvider:
         content = getattr(response, "text", None)
         if not content or not content.strip():
             raise ProviderError("empty_provider_response", "Gemini returned an empty answer.")
+        return content.strip()
+
+    def general_answer(self, question: str) -> str:
+        response = self._request(
+            lambda client: client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=f"Answer this general question: {question}",
+                config=genai_types.GenerateContentConfig(
+                    temperature=0,
+                    system_instruction=(
+                        "You are a general AI assistant. Answer from general knowledge, and do not claim "
+                        "you have read or verified any uploaded insurance documents. Do not cite or invent "
+                        "uploaded-document source labels such as [S1]. Be clear about uncertainty."
+                    ),
+                ),
+            )
+        )
+        self._record_usage(response)
+        content = getattr(response, "text", None)
+        if not content or not content.strip():
+            raise ProviderError("empty_provider_response", "Gemini returned an empty general answer.")
         return content.strip()
 
     def structured(self, prompt: str, schema: type[BaseModel]) -> BaseModel:

@@ -366,6 +366,118 @@ def test_gemini_rag_still_validates_citations(monkeypatch):
     assert "verbatim excerpts" in calls[0]["config"].system_instruction
 
 
+def test_weak_irrelevant_retrieval_hit_reproduces_citation_error(monkeypatch):
+    import app.llm as llm_module
+
+    provider, calls = _fake_provider(
+        monkeypatch,
+        _response("The retrieved policy does not state a deductible."),
+    )
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    with pytest.raises(ProviderError) as error:
+        llm_module.generate_answer(
+            "What is the deductible in my policy?",
+            [{
+                "id": "policy-chunk",
+                "document_id": "policy-1",
+                "filename": "policy.pdf",
+                "chunk_index": 0,
+                "text": "The policy covers wind damage to the insured building.",
+                "score": 0.1353,
+            }],
+            require_provider=True,
+        )
+
+    assert error.value.code == "ungrounded_provider_response"
+    assert "Gemini response did not contain valid citations" in str(error.value)
+    assert "[S1]" in calls[0]["contents"]
+
+
+def test_gemini_multiline_markdown_answer_accepts_only_known_citations(monkeypatch):
+    import app.llm as llm_module
+
+    answer_text = (
+        "## Coverage summary\n\n"
+        "- Wind damage is covered. [S1]\n"
+        "- Earthquake damage is excluded. [S2]\n\n"
+        "| Topic | Finding |\n"
+        "| --- | --- |\n"
+        "| Wind | Covered. [S1] |"
+    )
+    provider, _calls = _fake_provider(monkeypatch, _response(answer_text))
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    answer, mode = llm_module.generate_answer(
+        "What does this policy cover?",
+        [
+            {"filename": "policy.pdf", "chunk_index": 0, "text": "Wind damage is covered.", "score": 0.8},
+            {"filename": "policy.pdf", "chunk_index": 1, "text": "Earthquake damage is excluded.", "score": 0.7},
+        ],
+        require_provider=True,
+    )
+
+    assert mode == "gemini_cited_answer"
+    assert answer == answer_text
+
+
+def test_gemini_rejects_unknown_citation_ids(monkeypatch):
+    import app.llm as llm_module
+
+    provider, _calls = _fake_provider(monkeypatch, _response("The policy covers flooding. [S9]"))
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    with pytest.raises(ProviderError) as error:
+        llm_module.generate_answer(
+            "What does this policy cover?",
+            [{"filename": "policy.pdf", "chunk_index": 0, "text": "Wind damage is covered.", "score": 0.8}],
+            require_provider=True,
+        )
+
+    assert error.value.code == "ungrounded_provider_response"
+
+
+def test_gemini_explicit_insufficient_evidence_is_not_a_citation_failure(monkeypatch):
+    import app.llm as llm_module
+
+    provider, _calls = _fake_provider(monkeypatch, _response("INSUFFICIENT_EVIDENCE"))
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    answer, mode = llm_module.generate_answer(
+        "Does this policy cover flood damage?",
+        [{"filename": "policy.pdf", "chunk_index": 0, "text": "The policy covers wind damage.", "score": 0.8}],
+        require_provider=True,
+    )
+
+    assert mode == "insufficient_context"
+    assert answer == llm_module.INSUFFICIENT_EVIDENCE_ANSWER
+
+
+def test_general_gemini_answer_has_no_document_context_or_citations(monkeypatch):
+    import app.llm as llm_module
+
+    provider, calls = _fake_provider(monkeypatch, _response("Paris is the capital of France."))
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    answer, mode = llm_module.generate_general_answer("What is the capital of France?")
+
+    assert (answer, mode) == ("Paris is the capital of France.", "general_ai")
+    assert "Evidence:" not in calls[0]["contents"]
+    assert "Do not cite or invent" in calls[0]["config"].system_instruction
+
+
+def test_general_gemini_answer_rejects_fabricated_document_citation(monkeypatch):
+    import app.llm as llm_module
+
+    provider, _calls = _fake_provider(monkeypatch, _response("Paris is the capital. [S1]"))
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    with pytest.raises(ProviderError) as error:
+        llm_module.generate_general_answer("What is the capital of France?")
+
+    assert error.value.code == "unsupported_general_citation"
+
+
 def test_gemini_extraction_keeps_evidence_and_rejects_hallucinations(monkeypatch):
     import app.llm as llm_module
     from app.models import ExtractedEntity, ExtractedRecord, ExtractedRelationship

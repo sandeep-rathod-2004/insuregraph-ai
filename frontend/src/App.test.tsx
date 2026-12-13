@@ -521,6 +521,8 @@ describe("InsureGraph workspace", () => {
         id: "turn-1",
         answer: "## Verified answer\n\nThe claim is active.",
         generation_mode: "gemini_cited_answer",
+        answer_type: "document_grounded",
+        answer_label: "Grounded in uploaded documents",
         sources: [{ source_id: "S1", filename: "claim.pdf", text: "The claim is active.", score: 0.9 }],
         conversation_id: "new-conversation",
         conversation_title: "What is the claim status?",
@@ -545,10 +547,12 @@ describe("InsureGraph workspace", () => {
     expect(chatCall?.init?.headers).toBeTruthy();
     expect(JSON.parse(String(chatCall?.init?.body))).toMatchObject({
       conversation_id: "new-conversation",
-      question: "What is the claim status?"
+      question: "What is the claim status?",
+      answer_mode: "auto"
     });
     expect(new Headers(chatCall?.init?.headers).get("Authorization")).toBe("Bearer test-session-token");
     await waitFor(() => expect(screen.getByRole("log").textContent).toContain("Verified answer"));
+    expect(screen.getByText("Grounded in uploaded documents")).toBeTruthy();
     expect(screen.getByText("Sources (1)")).toBeTruthy();
   });
 
@@ -580,5 +584,56 @@ describe("InsureGraph workspace", () => {
     expect(await screen.findByText("policy.pdf: uploaded and queued for processing.")).toBeTruthy();
     expect(screen.getByText("QUEUED")).toBeTruthy();
     expect(screen.queryByText(/processing failed/i)).toBeNull();
+  });
+
+  it("labels general AI answers and sends the selected answer mode", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/chat/conversations") && init?.method === "POST") {
+        return response({
+          id: "general-conversation",
+          title: "New chat",
+          created_at: "2025-01-02T00:00:00Z",
+          updated_at: "2025-01-02T00:00:00Z",
+          message_count: 0
+        });
+      }
+      if (url.endsWith("/api/chat/conversations")) return response([]);
+      if (url.endsWith("/api/chat/conversations/general-conversation/messages")) return response([]);
+      if (url.endsWith("/api/chat") && init?.method === "POST") return response({
+        id: "general-turn",
+        answer: "Paris is the capital of France.",
+        generation_mode: "general_ai",
+        answer_type: "general_ai",
+        answer_label: "General AI — not verified against uploaded documents.",
+        sources: [],
+        conversation_id: "general-conversation",
+        conversation_title: "What is the capital of France?",
+        conversation_updated_at: "2025-01-02T00:01:00Z"
+      });
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "AI Assistant" }));
+    fireEvent.click(screen.getByRole("button", { name: "New Chat" }));
+    expect(await screen.findByRole("heading", { name: "New chat" })).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: "Answer mode" }), { target: { value: "general" } });
+    const composer = screen.getByRole("textbox", { name: "Message InsureGraph AI" });
+    fireEvent.change(composer, { target: { value: "What is the capital of France?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    expect(await screen.findByText("General AI — not verified against uploaded documents.")).toBeTruthy();
+    expect(screen.getByText("Paris is the capital of France.")).toBeTruthy();
+    expect(screen.queryByText(/Sources \(/)).toBeNull();
+    const chatCall = calls.find((call) => call.url.endsWith("/api/chat"));
+    expect(JSON.parse(String(chatCall?.init?.body))).toMatchObject({ answer_mode: "general" });
   });
 });

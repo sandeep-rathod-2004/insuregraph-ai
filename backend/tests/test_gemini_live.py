@@ -1,8 +1,9 @@
 import os
+import re
 
 import pytest
 
-from app.llm import generate_answer, generate_structured_extract
+from app.llm import generate_answer, generate_general_answer, generate_structured_extract
 from app.providers import GeminiProvider
 
 
@@ -38,6 +39,18 @@ def test_live_gemini_rag_answer_is_citation_validated(live_gemini, monkeypatch):
 
     assert mode == "gemini_cited_answer"
     assert "[S1]" in answer
+    assert live_gemini.usage_totals["total_tokens"] > 0
+
+
+def test_live_gemini_general_answer_has_no_document_citations(live_gemini, monkeypatch):
+    import app.llm as llm_module
+
+    monkeypatch.setattr(llm_module, "provider", live_gemini)
+    answer, mode = generate_general_answer("Why do people use insurance?")
+
+    assert mode == "general_ai"
+    assert answer.strip()
+    assert not re.search(r"\[S\d+\]", answer)
     assert live_gemini.usage_totals["total_tokens"] > 0
 
 

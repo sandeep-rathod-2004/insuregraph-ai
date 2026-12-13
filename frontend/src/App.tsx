@@ -14,6 +14,8 @@ const ACCESS_TOKEN_KEY = "insuregraph.access_token";
 const SELECTED_CONVERSATION_KEY = "insuregraph.selected_conversation";
 type AuthMode = "login" | "register";
 type AuthState = "checking" | "unauthenticated" | "authenticated";
+type ChatAnswerMode = "auto" | "documents" | "general";
+type ChatAnswerType = "document_grounded" | "general_ai" | "insufficient_context" | "legacy_unclassified";
 type ChatConversation = {
   id: string;
   title: string;
@@ -28,6 +30,8 @@ type ChatConversationMessage = {
   content: string;
   created_at?: string;
   generation_mode?: string;
+  answer_type?: ChatAnswerType;
+  answer_label?: string;
   sources?: Array<{ source_id: string; filename: string; text: string; score?: number }>;
   state?: "loading" | "error";
   retryQuestion?: string;
@@ -95,6 +99,7 @@ export default function App() {
   const [noticeType, setNoticeType] = useState<"success" | "info" | "error">("error");
   const [busy, setBusy] = useState(false);
   const [chatBusy, setChatBusy] = useState(false);
+  const [answerMode, setAnswerMode] = useState<ChatAnswerMode>("auto");
   const [mobileNav, setMobileNav] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
   const [question, setQuestion] = useState("");
@@ -638,7 +643,12 @@ export default function App() {
       const data = await api("/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: userQuestion, conversation_id: conversationId, top_k: 5 })
+        body: JSON.stringify({
+          question: userQuestion,
+          conversation_id: conversationId,
+          top_k: 5,
+          answer_mode: answerMode
+        })
       });
       if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
       const createdAt = new Date().toISOString();
@@ -668,6 +678,8 @@ export default function App() {
             role: "assistant",
             content: data.answer,
             generation_mode: data.generation_mode,
+            answer_type: data.answer_type,
+            answer_label: data.answer_label,
             sources: data.sources || [],
             created_at: createdAt
           }
@@ -1049,7 +1061,7 @@ export default function App() {
                 {conversationMessagesLoading
                   ? <div className="conversation-empty"><span className="typing-indicator"><i /><i /><i /></span><p>Loading this conversation…</p></div>
                   : conversationMessages.length === 0
-                  ? <div className="conversation-empty"><div className="empty-chat-icon"><BrainCircuit size={25} /></div><h3>What would you like to know?</h3><p>Ask a question about your uploaded documents. Answers are generated automatically and include source references.</p></div>
+                  ? <div className="conversation-empty"><div className="empty-chat-icon"><BrainCircuit size={25} /></div><h3>What would you like to know?</h3><p>Choose Auto, uploaded documents, or general AI. Document-grounded answers include citations; general answers are clearly labeled.</p></div>
                   : conversationMessages.map((message) =>
                     <article className={`chat-message ${message.role}`} key={message.id}>
                       <div className="chat-avatar">{message.role === "user" ? "You" : <BrainCircuit size={16} />}</div>
@@ -1058,6 +1070,10 @@ export default function App() {
                         {message.state === "loading"
                           ? <div className="typing-indicator" aria-label="Assistant is thinking"><i /><i /><i /></div>
                           : <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div>}
+                        {message.role === "assistant" && !message.state && (() => {
+                          const classification = getChatAnswerClassification(message.answer_type, message.generation_mode);
+                          return <div className={`answer-source-label ${classification.type}`} role="status">{message.answer_label || classification.label}</div>;
+                        })()}
                         {message.state === "error" && message.retryQuestion &&
                           <button className="secondary-button retry-answer" onClick={() => void ask(message.retryQuestion)}><RefreshCw size={14} /> Retry response</button>}
                         {message.role === "assistant" && message.generation_mode && <small className="generation-label">{message.generation_mode.replace(/_/g, " ")}</small>}
@@ -1066,7 +1082,7 @@ export default function App() {
                             <summary>Sources ({message.sources?.length})</summary>
                             {message.sources?.map((source, index) =>
                               <article key={`${source.source_id}-${index}`}>
-                                <strong>{source.filename}</strong>{source.score !== undefined && <small> · relevance {source.score.toFixed(2)}</small>}
+                                <strong>{source.source_id} · {source.filename}</strong>{source.score !== undefined && <small> · relevance {source.score.toFixed(2)}</small>}
                                 <p>{source.text}</p>
                               </article>
                             )}
@@ -1076,6 +1092,22 @@ export default function App() {
                   )}
               </div>
               <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
+                <label className="answer-mode-control">
+                  <span>Answer mode</span>
+                  <select
+                    aria-label="Answer mode"
+                    value={answerMode}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      if (value === "auto" || value === "documents" || value === "general") setAnswerMode(value);
+                    }}
+                    disabled={chatBusy}
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="documents">Uploaded documents only</option>
+                    <option value="general">General AI</option>
+                  </select>
+                </label>
                 <textarea
                   value={chatDraft}
                   onChange={(event) => setChatDraft(event.target.value)}
@@ -1089,7 +1121,7 @@ export default function App() {
                   {chatBusy ? <span className="typing-indicator"><i /><i /><i /></span> : <ArrowRight size={18} />}
                   <span>{chatBusy ? "Thinking…" : "Send"}</span>
                 </button>
-                <small>AI responses may be imperfect. Verify important details against the cited source documents.</small>
+                <small>General AI is not verified against uploaded documents. Verify document answers against their cited sources.</small>
               </form>
             </section>
           </div>
@@ -1246,6 +1278,28 @@ export default function App() {
       </main>
     </div>
   );
+}
+
+function getChatAnswerClassification(
+  answerType?: ChatAnswerType,
+  generationMode?: string
+): { type: ChatAnswerType; label: string } {
+  const resolvedType = answerType || (
+    generationMode === "general_ai"
+      ? "general_ai"
+      : generationMode === "insufficient_context"
+      ? "insufficient_context"
+      : generationMode?.endsWith("_cited_answer")
+      ? "document_grounded"
+      : "legacy_unclassified"
+  );
+  const labels: Record<ChatAnswerType, string> = {
+    document_grounded: "Grounded in uploaded documents",
+    general_ai: "General AI — not verified against uploaded documents.",
+    insufficient_context: "Uploaded documents do not contain sufficient evidence.",
+    legacy_unclassified: "Earlier answer — source status unavailable."
+  };
+  return { type: resolvedType, label: labels[resolvedType] };
 }
 
 function Metric({ icon: Icon, label, value, tone = "lavender" }: {icon?: React.ComponentType<any>; label: string; value: any; tone?: string}) {

@@ -44,6 +44,7 @@ class ChatRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=20)
     document_ids: list[str] | None = None
     conversation_id: str | None = Field(default=None, min_length=1, max_length=36)
+    answer_mode: Literal["auto", "documents", "general"] = "auto"
     min_score: float = Field(default=0.0, ge=0.0, le=1.0)
     max_context_chars: int | None = Field(default=None, ge=500, le=50000)
 

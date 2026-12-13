@@ -294,6 +294,7 @@ OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
 OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "30"))
 OPENAI_MAX_RETRIES = _positive_int("OPENAI_MAX_RETRIES", 2)
 RAG_MAX_CONTEXT_CHARS = int(os.getenv("RAG_MAX_CONTEXT_CHARS", "12000"))
+CHAT_MIN_RELEVANCE_SCORE = float(os.getenv("CHAT_MIN_RELEVANCE_SCORE", "0.18"))
 MAX_UPLOAD_MB = _positive_int("MAX_UPLOAD_MB", 25)
 MAX_UPLOAD_FILES = _positive_int("MAX_UPLOAD_FILES", 10)
 MAX_UPLOAD_REQUEST_MB = _positive_int("MAX_UPLOAD_REQUEST_MB", 32)
@@ -305,6 +306,8 @@ if not GEMINI_MODEL:
     raise ValueError("GEMINI_MODEL must not be empty.")
 if not 500 <= RAG_MAX_CONTEXT_CHARS <= 100000:
     raise ValueError("RAG_MAX_CONTEXT_CHARS must be between 500 and 100000.")
+if not 0.0 <= CHAT_MIN_RELEVANCE_SCORE <= 1.0:
+    raise ValueError("CHAT_MIN_RELEVANCE_SCORE must be between 0 and 1.")
 if MAX_UPLOAD_MB < 1:
     raise ValueError("MAX_UPLOAD_MB must be at least 1.")
 if not 1 <= MAX_UPLOAD_FILES <= 50:

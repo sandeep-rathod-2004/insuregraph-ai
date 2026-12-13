@@ -37,10 +37,12 @@ Upload results are independent per file. A failure includes `error.error_code`, 
 `POST /api/chat`
 
 ```json
-{"question":"What is the stated deadline?","top_k":5,"document_ids":["optional-id"],"min_score":0.0}
+{"question":"What is the stated deadline?","top_k":5,"answer_mode":"auto","document_ids":["optional-id"]}
 ```
 
-Response includes `answer`, `generation_mode`, and ranked `sources` with source ID (`S1`), filename, chunk index, snippet, and score. `GET /api/chat/history` returns persisted history. Insufficient retrieval returns an explicit message, not an uncited answer.
+`answer_mode` may be `auto` (default), `documents`, or `general`. Auto routes clearly document-specific questions to retrieval and other questions to general AI. Document answers include `answer_type: "document_grounded"` and source IDs; general answers include `answer_type: "general_ai"` and the label “General AI — not verified against uploaded documents.” Document-only questions without sufficiently relevant evidence return `answer_type: "insufficient_context"` without citations. `CHAT_MIN_RELEVANCE_SCORE` sets the chat retrieval floor (default `0.18`).
+
+Response includes `answer`, `answer_type`, `answer_label`, `generation_mode`, and ranked `sources` with source ID (`S1`), filename, chunk index, snippet, and score. General and insufficient-context responses have no document sources. `GET /api/chat/history` returns persisted history; conversation messages retain compatible generation modes and derive the answer type for older records.
 
 ## Knowledge graph
 - `GET /api/graph`

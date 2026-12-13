@@ -174,6 +174,11 @@ footer { display: flex; justify-content: space-between; padding: 22px 2px 4px; c
 .markdown-content th, .markdown-content td { padding: 7px 9px; border: 1px solid #e7e6ef; text-align: left; }
 .markdown-content th { background: #f7f6fc; }
 .generation-label { display: inline-block; margin-top: 8px; color: #a1a3b1; font-size: 9px; text-transform: capitalize; }
+.answer-source-label { display: inline-flex; max-width: 100%; margin-top: 8px; border-radius: 999px; padding: 5px 9px; font-size: 9px; font-weight: 700; line-height: 1.4; }
+.answer-source-label.document_grounded { background: #edf7f3; color: #3d846c; }
+.answer-source-label.general_ai { background: #edf4ff; color: #4b6f9e; }
+.answer-source-label.insufficient_context { background: #fff7e8; color: #966a25; }
+.answer-source-label.legacy_unclassified { background: #f1f1f5; color: #777b8d; }
 .message-sources { margin-top: 11px; border: 1px solid #eeedf4; border-radius: 9px; padding: 8px 10px; background: #fcfcff; }
 .message-sources summary { color: #6557d9; cursor: pointer; font-size: 10px; font-weight: 700; }
 .message-sources article { margin-top: 8px; padding-top: 8px; border-top: 1px solid #f0eff5; }
@@ -184,6 +189,9 @@ footer { display: flex; justify-content: space-between; padding: 22px 2px 4px; c
 .chat-error { display: flex; align-items: center; gap: 8px; margin: 10px 16px 0; padding: 9px 11px; border: 1px solid #f1cbbd; border-radius: 9px; background: #fff7f2; color: #9a5a43; font-size: 11px; }
 .chat-error span { flex: 1; }.chat-error button { border: 0; background: transparent; color: #785244; font-size: 10px; font-weight: 800; text-decoration: underline; }
 .chat-composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px 10px; padding: 12px 16px 14px; border-top: 1px solid #f0eff5; background: #fff; }
+.answer-mode-control { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; color: #858999; font-size: 10px; }
+.answer-mode-control select { min-height: 31px; border: 1px solid #e1e3ec; border-radius: 8px; padding: 0 9px; background: #fbfbfd; color: #55596d; font-size: 10px; }
+.answer-mode-control select:focus { border-color: #aaa3e9; outline: none; box-shadow: 0 0 0 2px #efedff; }
 .chat-composer textarea { min-height: 54px; max-height: 160px; resize: vertical; border: 1px solid #e1e3ec; border-radius: 11px; outline: none; padding: 12px; color: #303149; background: #fbfbfd; font-size: 12px; }
 .chat-composer textarea:focus { border-color: #aaa3e9; box-shadow: 0 0 0 3px #efedff; }
 .chat-composer .primary-button { min-width: 83px; align-self: stretch; }

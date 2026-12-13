@@ -20,7 +20,7 @@ from app.db_models import (
 )
 from app.evaluation import prf, run_evaluation
 from app.knowledge_graph import shortest_path, traverse
-from app.llm import generate_answer
+from app.llm import generate_answer, is_document_specific_question
 from app.providers import OpenAIProvider
 from app.retrieval import Retriever
 
@@ -78,6 +78,43 @@ def test_empty_retrieval_returns_insufficient_context():
     answer, mode = generate_answer("Where is the office?", [])
     assert mode == "insufficient_context"
     assert "could not find supporting information" in answer
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("What is a deductible?", False),
+        ("How does a deductible work?", False),
+        ("What is my deductible?", True),
+        ("What is the deductible in my policy?", True),
+        ("Does this policy cover flood damage?", True),
+        ("What claim is assigned?", True),
+        ("What is the capital of France?", False),
+    ],
+)
+def test_chat_auto_scope_classifies_document_questions(question, expected):
+    assert is_document_specific_question(question) is expected
+
+
+def test_tfidf_weak_policy_overlap_is_below_chat_relevance_floor():
+    from app.config import CHAT_MIN_RELEVANCE_SCORE
+
+    retriever = object.__new__(Retriever)
+    retriever.model = None
+    retriever.chroma = None
+    results = retriever.search(
+        "What is the deductible in my policy?",
+        chunks=[{
+            "id": "policy-chunk",
+            "document_id": "policy-1",
+            "filename": "policy.pdf",
+            "chunk_index": 0,
+            "text": "The policy covers wind damage to the insured building.",
+        }],
+    )
+
+    assert len(results) == 1
+    assert results[0]["score"] < CHAT_MIN_RELEVANCE_SCORE
 
 
 def test_auth_enabled_requires_strong_jwt_secret(monkeypatch):
@@ -469,6 +506,8 @@ def test_chat_uses_provider_without_credential_validation_and_persists_owned_con
     )
     assert generated.status_code == 200
     assert generated.json()["generation_mode"] == "gemini_cited_answer"
+    assert generated.json()["answer_type"] == "document_grounded"
+    assert generated.json()["answer_label"] == "Grounded in uploaded documents"
     assert generated.json()["answer"].startswith("The record shows")
     assert fake_provider.answer_calls == 1
     assert fake_provider.validation_calls == 0
@@ -498,6 +537,7 @@ def test_chat_uses_provider_without_credential_validation_and_persists_owned_con
     assert messages.status_code == 200
     assert [message["role"] for message in messages.json()] == ["user", "assistant"]
     assert messages.json()[1]["content"] == generated.json()["answer"]
+    assert messages.json()[1]["answer_type"] == "document_grounded"
     conversation = client.get("/api/chat/conversations", headers=owner_headers).json()[0]
     assert conversation["title"] == "What is the current state of claim CLM-501?"
     assert conversation["message_count"] == 1
@@ -541,6 +581,155 @@ def test_chat_uses_provider_without_credential_validation_and_persists_owned_con
         assert db.scalar(select(func.count()).select_from(ChatMessage).where(
             ChatMessage.conversation_id == conversation_id
         )) == 0
+
+
+def test_auto_chat_uses_general_gemini_without_retrieving_document_chunks(api_client, monkeypatch):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+    from app import llm
+
+    class FakeGemini:
+        name = "gemini"
+        configured = True
+
+        def general_answer(self, question):
+            assert question == "What is the capital of France?"
+            return "Paris is the capital of France."
+
+        def answer(self, *_args):
+            pytest.fail("A general question must not be sent with document evidence.")
+
+    monkeypatch.setattr(llm, "provider", FakeGemini())
+    monkeypatch.setattr(main.retriever, "search", lambda *_args, **_kwargs: pytest.fail(
+        "Auto general-answer routing must not retrieve document chunks."
+    ))
+
+    response = client.post(
+        "/api/chat",
+        json={"question": "What is the capital of France?"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Paris is the capital of France."
+    assert response.json()["answer_type"] == "general_ai"
+    assert response.json()["answer_label"] == "General AI — not verified against uploaded documents."
+    assert response.json()["sources"] == []
+
+
+def test_document_question_with_weak_irrelevant_hit_returns_insufficient_context(api_client, monkeypatch):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+    from app import llm
+
+    class FakeGemini:
+        name = "gemini"
+        configured = True
+
+        def answer(self, *_args):
+            pytest.fail("A weakly related chunk must not be sent to Gemini.")
+
+        def general_answer(self, *_args):
+            pytest.fail("A policy-specific question must not switch to general knowledge.")
+
+    monkeypatch.setattr(llm, "provider", FakeGemini())
+    monkeypatch.setattr(main.retriever, "search", lambda *_args, **_kwargs: [{
+        "id": "weak-policy-chunk",
+        "document_id": "policy-1",
+        "filename": "policy.pdf",
+        "chunk_index": 0,
+        "text": "The policy covers wind damage to the insured building.",
+        "score": 0.1353,
+    }])
+
+    response = client.post(
+        "/api/chat",
+        json={"question": "What is the deductible in my policy?"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer_type"] == "insufficient_context"
+    assert "do not contain sufficient relevant information" in response.json()["answer"]
+    assert response.json()["sources"] == []
+
+
+def test_chat_retrieval_never_uses_another_users_document_chunks(api_client, monkeypatch):
+    client, session_factory, _engine, main, auth, _providers = api_client
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "JWT_SECRET", "test-secret-with-more-than-thirty-two-characters")
+    owner_a = client.post(
+        "/api/auth/register",
+        json={"email": "retrieval-owner-a@example.test", "password": "a-long-test-password-123"},
+    ).json()
+    owner_b = client.post(
+        "/api/auth/register",
+        json={"email": "retrieval-owner-b@example.test", "password": "another-long-password-123"},
+    ).json()
+    with session_factory() as db:
+        user_a = db.scalar(select(User).where(User.email == "retrieval-owner-a@example.test"))
+        user_b = db.scalar(select(User).where(User.email == "retrieval-owner-b@example.test"))
+        db.add(Document(
+            id="retrieval-private-document",
+            owner_id=user_a.id,
+            filename="private-policy.txt",
+            status="COMPLETED",
+        ))
+        db.add(DocumentChunk(
+            id="retrieval-private-chunk",
+            document_id="retrieval-private-document",
+            owner_id=user_a.id,
+            chunk_index=0,
+            text="Policy PL-987 covers wind damage.",
+        ))
+        db.commit()
+        owner_a_id = user_a.id
+        owner_b_id = user_b.id
+
+    from app import llm
+
+    class FakeGemini:
+        name = "gemini"
+        configured = True
+
+        def answer(self, _question, _context):
+            return "Policy PL-987 covers wind damage. [S1]"
+
+        def general_answer(self, *_args):
+            pytest.fail("This test explicitly requests document answers.")
+
+    monkeypatch.setattr(llm, "provider", FakeGemini())
+    searched_document_ids = []
+
+    def search(_question, _top_k, chunks=None, **_kwargs):
+        searched_document_ids.extend(chunk["document_id"] for chunk in chunks or [])
+        return [dict(chunk, score=0.9) for chunk in chunks or []]
+
+    monkeypatch.setattr(main.retriever, "search", search)
+    response_b = client.post(
+        "/api/chat",
+        json={
+            "question": "What does this policy cover?",
+            "answer_mode": "documents",
+            "document_ids": ["retrieval-private-document"],
+        },
+        headers={"Authorization": f"Bearer {owner_b['access_token']}"},
+    )
+    response_a = client.post(
+        "/api/chat",
+        json={
+            "question": "What does this policy cover?",
+            "answer_mode": "documents",
+            "document_ids": ["retrieval-private-document"],
+        },
+        headers={"Authorization": f"Bearer {owner_a['access_token']}"},
+    )
+
+    assert owner_a_id != owner_b_id
+    assert response_b.status_code == 200
+    assert response_b.json()["answer_type"] == "insufficient_context"
+    assert response_b.json()["sources"] == []
+    assert response_a.status_code == 200
+    assert response_a.json()["answer_type"] == "document_grounded"
+    assert response_a.json()["sources"][0]["document_id"] == "retrieval-private-document"
+    assert searched_document_ids == ["retrieval-private-document"]
 
 
 def test_provider_failure_rolls_back_new_chat_conversation(api_client, monkeypatch):
