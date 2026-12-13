@@ -18,7 +18,8 @@ from sqlalchemy.orm import sessionmaker
 from app.auth import hash_password, verify_password
 from app.db_models import (
     Base, ChatConversation, ChatMessage, Document, DocumentChunk, DocumentDeletion,
-    GraphEdge, GraphNode, ProcessingJob, User, WorkflowRun, utc_now,
+    EvaluationRun, GraphEdge, GraphNode, HumanEvaluation, ProcessingJob, User,
+    WorkflowRun, utc_now,
 )
 from app.evaluation import prf, run_evaluation
 from app.knowledge_graph import shortest_path, traverse
@@ -118,6 +119,18 @@ def api_client(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def _register_authenticated_user(client, monkeypatch, main, auth, email):
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "JWT_SECRET", "test-secret-with-more-than-thirty-two-characters")
+    response = client.post(
+        "/api/auth/register",
+        json={"email": email, "password": "a-long-test-password-123"},
+    )
+    assert response.status_code == 201
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
 def test_missing_openai_key_is_explicit_and_never_fabricates():
     answer, mode = generate_answer(
         "What is in this file?",
@@ -131,6 +144,84 @@ def test_empty_retrieval_returns_insufficient_context():
     answer, mode = generate_answer("Where is the office?", [])
     assert mode == "insufficient_context"
     assert "could not find supporting information" in answer
+
+
+def test_chat_request_limits_accept_boundaries_and_reject_oversized_inputs(api_client, monkeypatch):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+    monkeypatch.setattr(main, "generate_general_answer", lambda _question: ("Test answer.", "general_ai"))
+
+    accepted = client.post(
+        "/api/chat",
+        json={
+            "question": "q" * 4000,
+            "document_ids": [f"document-{index}" for index in range(100)],
+            "answer_mode": "general",
+        },
+    )
+    assert accepted.status_code == 200
+
+    too_long_question = client.post(
+        "/api/chat",
+        json={"question": "q" * 4001, "answer_mode": "general"},
+    )
+    assert too_long_question.status_code == 422
+
+    too_many_documents = client.post(
+        "/api/chat",
+        json={
+            "question": "What is in these documents?",
+            "document_ids": [f"document-{index}" for index in range(101)],
+            "answer_mode": "general",
+        },
+    )
+    assert too_many_documents.status_code == 422
+
+
+def test_chat_cors_patch_preflight_and_rename_api(api_client, monkeypatch):
+    client, _session_factory, _engine, main, auth, _providers = api_client
+    headers = _register_authenticated_user(
+        client, monkeypatch, main, auth, "cors-owner@example.test"
+    )
+    origin = "https://frontend.example.test"
+    preflight = client.options(
+        "/api/chat/conversations/example-conversation",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "PATCH",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == origin
+    assert preflight.headers["access-control-allow-credentials"] == "true"
+    assert {
+        method.strip()
+        for method in preflight.headers["access-control-allow-methods"].split(",")
+    } >= {"GET", "POST", "PATCH", "DELETE"}
+    existing_origin_preflight = client.options(
+        "/api/chat/conversations/example-conversation",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "PATCH",
+        },
+    )
+    assert existing_origin_preflight.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+    created = client.post(
+        "/api/chat/conversations",
+        json={"title": "Original title"},
+        headers=headers,
+    )
+    assert created.status_code == 201
+    renamed = client.patch(
+        f"/api/chat/conversations/{created.json()['id']}",
+        json={"title": "Renamed conversation"},
+        headers={**headers, "Origin": origin},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["title"] == "Renamed conversation"
+    assert renamed.headers["access-control-allow-origin"] == origin
 
 
 @pytest.mark.parametrize(
@@ -1992,6 +2083,76 @@ def test_golden_dataset_and_human_evaluation_are_persisted(api_client):
     })
     assert feedback.status_code == 201
     assert client.get("/api/evaluation/human").json()[0]["faithfulness"] == 3
+
+
+def test_human_evaluation_validates_run_ownership_and_allows_null_run(
+    api_client, monkeypatch
+):
+    client, session_factory, _engine, main, auth, _providers = api_client
+    owner_headers = _register_authenticated_user(
+        client, monkeypatch, main, auth, "evaluation-owner@example.test"
+    )
+    _register_authenticated_user(
+        client, monkeypatch, main, auth, "evaluation-other@example.test"
+    )
+
+    with session_factory() as db:
+        owner = db.scalar(select(User).where(User.email == "evaluation-owner@example.test"))
+        other = db.scalar(select(User).where(User.email == "evaluation-other@example.test"))
+        owner_id = owner.id
+        db.add_all([
+            EvaluationRun(
+                id="owner-evaluation-run",
+                owner_id=owner.id,
+                metrics={},
+                results=[],
+                methodology="test",
+            ),
+            EvaluationRun(
+                id="other-evaluation-run",
+                owner_id=other.id,
+                metrics={},
+                results=[],
+                methodology="test",
+            ),
+        ])
+        db.commit()
+
+    payload = {"relevance": 4, "faithfulness": 3, "comments": "Reviewed."}
+    owner_response = client.post(
+        "/api/evaluation/human",
+        json={**payload, "evaluation_run_id": "owner-evaluation-run"},
+        headers=owner_headers,
+    )
+    cross_user_response = client.post(
+        "/api/evaluation/human",
+        json={**payload, "evaluation_run_id": "other-evaluation-run"},
+        headers=owner_headers,
+    )
+    nonexistent_response = client.post(
+        "/api/evaluation/human",
+        json={**payload, "evaluation_run_id": "missing-evaluation-run"},
+        headers=owner_headers,
+    )
+    null_run_response = client.post(
+        "/api/evaluation/human",
+        json={**payload, "evaluation_run_id": None},
+        headers=owner_headers,
+    )
+
+    assert owner_response.status_code == 201
+    assert cross_user_response.status_code == 404
+    assert nonexistent_response.status_code == 404
+    assert cross_user_response.json() == nonexistent_response.json()
+    assert null_run_response.status_code == 201
+    with session_factory() as db:
+        stored = db.scalars(select(HumanEvaluation).order_by(HumanEvaluation.id)).all()
+        assert len(stored) == 2
+        assert {item.evaluation_run_id for item in stored} == {
+            "owner-evaluation-run",
+            None,
+        }
+        assert {item.evaluator_user_id for item in stored} == {owner_id}
 
 
 def test_evaluation_api_accepts_versioned_chunks_and_extraction_labels(api_client):

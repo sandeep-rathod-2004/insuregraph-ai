@@ -40,9 +40,9 @@ class ExpectedRelationship(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    question: str = Field(min_length=2)
+    question: str = Field(min_length=2, max_length=4000)
     top_k: int = Field(default=5, ge=1, le=20)
-    document_ids: list[str] | None = None
+    document_ids: list[str] | None = Field(default=None, max_length=100)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=36)
     answer_mode: Literal["auto", "documents", "general"] = "auto"
     min_score: float = Field(default=0.0, ge=0.0, le=1.0)

@@ -1418,8 +1418,11 @@ function getChatAnswerClassification(
   return { type: resolvedType, label: labels[resolvedType] };
 }
 
-function Metric({ icon: Icon, label, value, tone = "lavender" }: {icon?: React.ComponentType<any>; label: string; value: any; tone?: string}) {
-  return <article className={`metric-card ${tone}`}><div className="metric-icon">{Icon && <Icon size={18} />}</div><div><strong>{value}</strong><span>{label}</span></div></article>;
+function Metric({ icon: Icon, label, value, tone = "lavender" }: {icon?: React.ComponentType<any>; label: string; value: React.ReactNode; tone?: string}) {
+  const displayValue = value == null || (typeof value === "number" && !Number.isFinite(value))
+    ? "N/A"
+    : value;
+  return <article className={`metric-card ${tone}`}><div className="metric-icon">{Icon && <Icon size={18} />}</div><div><strong>{displayValue}</strong><span>{label}</span></div></article>;
 }
 
 function SectionTitle({ title, subtitle }) {

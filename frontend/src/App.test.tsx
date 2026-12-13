@@ -73,11 +73,10 @@ describe("InsureGraph workspace", () => {
           keyword_f1: 0.67,
           extraction_entity_f1: 1,
           relationship_f1: 1,
-          retrieval_precision_at_k: 0.2,
-          retrieval_recall_at_k: 1,
+          retrieval_precision_at_k: 0,
+          retrieval_recall_at_k: Number.POSITIVE_INFINITY,
           mrr: 1,
           semantic_similarity: null,
-          llm_judge_faithfulness: null,
           exact_match: null,
           metric_categories: {
             exact_keyword_matching: { status: "calculated", method: "Token overlap." },
@@ -172,6 +171,26 @@ describe("InsureGraph workspace", () => {
     expect(screen.getAllByText("Claim CLM-501 is linked to Policy POL-501.").length).toBeGreaterThan(1);
     expect(screen.getByText("Extracted facts and source evidence")).toBeTruthy();
     expect(screen.getByText(/chunk chunk-1/)).toBeTruthy();
+  });
+
+  it("renders nullable, missing, and non-finite metrics as N/A while preserving zero", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Evaluation" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run golden dataset" }));
+    await screen.findByText("Exact match");
+
+    const displayedValue = (label: string) => {
+      const card = screen.getByText(label).closest(".metric-card");
+      const value = card?.querySelector("strong");
+      if (!value) throw new Error(`Metric value for "${label}" was not rendered.`);
+      return value.textContent;
+    };
+
+    expect(displayedValue("Semantic similarity")).toBe("N/A");
+    expect(displayedValue("LLM judge faithfulness")).toBe("N/A");
+    expect(displayedValue("Exact match")).toBe("N/A");
+    expect(displayedValue("Retrieval Recall@K")).toBe("N/A");
+    expect(displayedValue("Retrieval Precision@K")).toBe("0");
   });
 
   it("returns an expired-token session to the public authentication screen", async () => {

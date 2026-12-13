@@ -199,7 +199,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -1233,6 +1233,13 @@ def delete_golden_example(example_id: str, user: User | None = Depends(current_u
 
 @app.post("/api/evaluation/human", status_code=201)
 def human_evaluation(payload: HumanEvaluationRequest, user: User | None = Depends(current_user), db: Session = Depends(get_db)):
+    if payload.evaluation_run_id is not None:
+        evaluation_run = db.get(EvaluationRun, payload.evaluation_run_id)
+        if evaluation_run is None or (
+            AUTH_ENABLED and evaluation_run.owner_id != (user.id if user else None)
+        ):
+            raise HTTPException(status_code=404, detail="Evaluation run not found.")
+
     record = HumanEvaluation(
         id=str(uuid4()), evaluation_run_id=payload.evaluation_run_id,
         evaluator_user_id=user.id if user else None, answer_id=payload.answer_id,

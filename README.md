@@ -93,7 +93,11 @@ Uploads at or above `ASYNC_PROCESSING_THRESHOLD_MB` are queued. Their status and
 
 Authentication is enabled by default. Provide a randomly generated `JWT_SECRET` of at least 32 characters, register a user via `POST /api/auth/register`, and send the returned bearer token on protected API requests. The web app stores the token for the current browser session only. To run an unauthenticated local demo, explicitly set `AUTH_ENABLED=false`; never expose that mode to a network. The Compose API port is bound to loopback by default.
 
-The Compose frontend and Neo4j ports remain bound to all host interfaces, and Neo4j uses a committed development credential. Keep this stack on a trusted local network; replace the demo credential and restrict those ports before any shared deployment.
+The Compose Neo4j ports are bound to loopback. Before starting the Compose stack,
+set `NEO4J_PASSWORD` in the project `.env` or shell environment to an operator-
+provided password accepted by Neo4j; there is no committed default credential.
+The optional graph mirror also requires matching `NEO4J_URI`, `NEO4J_USER`, and
+`NEO4J_PASSWORD` values in `backend/.env`.
 
 ## AI providers
 
