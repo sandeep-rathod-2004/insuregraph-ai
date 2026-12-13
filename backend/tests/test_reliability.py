@@ -1006,7 +1006,7 @@ def test_chat_exposes_safe_citation_diagnostics_without_answer_text(api_client, 
             return "Synthetic private answer text without a citation."
 
         def repair_answer(self, _question, _context, _previous_answer):
-            return "Synthetic private repaired text without a citation."
+            return '{"blocks":[{"block_id":"B1","text":"Synthetic private repaired text without a citation."}]}'
 
         def general_answer(self, *_args):
             pytest.fail("A document question must not use general knowledge.")
@@ -1038,6 +1038,7 @@ def test_chat_exposes_safe_citation_diagnostics_without_answer_text(api_client, 
         "block_index": 1,
         "kind": "paragraph",
         "line_numbers": [1],
+        "block_line_numbers": [1],
     }]
     assert detail["diagnostics"]["response_empty"] is False
     assert "Synthetic private answer text" not in response.text

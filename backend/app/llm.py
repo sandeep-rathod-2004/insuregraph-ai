@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 from typing import Any
@@ -325,6 +326,7 @@ def _citation_validation(
                     "block_index": block_index,
                     "kind": block["kind"],
                     "line_numbers": uncited_sentence_lines,
+                    "block_line_numbers": block["line_numbers"],
                 })
             else:
                 cited_content = True
@@ -338,6 +340,7 @@ def _citation_validation(
                 "block_index": block_index,
                 "kind": block["kind"],
                 "line_numbers": content_line_numbers,
+                "block_line_numbers": block["line_numbers"],
             })
 
     citation_ids = sorted(citation_ids_found, key=lambda value: int(value[1:]))
@@ -411,6 +414,131 @@ def _citation_error_metadata(
     return metadata
 
 
+def _citation_repair_blocks(answer: str, diagnostics: dict[str, Any]) -> list[dict[str, Any]]:
+    if diagnostics["response_empty"]:
+        return [{"block_id": "B1", "kind": "answer", "text": "", "line_numbers": []}]
+
+    lines = answer.splitlines()
+    list_marker = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d+[.)])\s+")
+    repair_blocks = []
+    for block in diagnostics["uncited_content_blocks"]:
+        line_numbers = block.get("block_line_numbers", block["line_numbers"])
+        if not line_numbers or any(line_number < 1 or line_number > len(lines) for line_number in line_numbers):
+            raise ValueError("Citation diagnostics contain invalid block line positions.")
+        block_lines = [lines[line_number - 1] for line_number in line_numbers]
+        if block["kind"] == "list_item":
+            marker_match = list_marker.match(block_lines[0])
+            if not marker_match:
+                raise ValueError("Uncited list item is missing its Markdown marker.")
+            block_lines[0] = list_marker.sub("", block_lines[0], count=1)
+            block_lines = [block_lines[0].strip(), *(line.strip() for line in block_lines[1:])]
+        else:
+            block_lines = [line.strip() for line in block_lines]
+        repair_blocks.append({
+            "block_id": f"B{block['block_index']}",
+            "kind": block["kind"],
+            "text": "\n".join(block_lines),
+            "line_numbers": line_numbers,
+        })
+    if not repair_blocks:
+        raise ValueError("No repairable content blocks were identified.")
+    return repair_blocks
+
+
+def _apply_citation_repairs(answer: str, repair_response: str, blocks: list[dict[str, Any]]) -> str:
+    payload = json.loads(repair_response)
+    if not isinstance(payload, dict) or set(payload) != {"blocks"} or not isinstance(payload["blocks"], list):
+        raise ValueError("Citation repair response must contain a blocks array.")
+
+    expected_ids = {block["block_id"] for block in blocks}
+    repaired_by_id: dict[str, str] = {}
+    for item in payload["blocks"]:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"block_id", "text"}
+            or not isinstance(item["block_id"], str)
+            or not isinstance(item["text"], str)
+            or item["block_id"] in repaired_by_id
+        ):
+            raise ValueError("Citation repair response contains an invalid block.")
+        repaired_by_id[item["block_id"]] = item["text"]
+    if set(repaired_by_id) != expected_ids:
+        raise ValueError("Citation repair response does not match the requested blocks.")
+
+    if blocks[0]["kind"] == "answer":
+        if len(blocks) != 1 or blocks[0]["block_id"] != "B1":
+            raise ValueError("Full-answer repair must contain only one answer block.")
+        return repaired_by_id["B1"].strip()
+
+    source_lines = answer.splitlines()
+    replaced_lines: dict[int, list[str]] = {}
+    removed_lines: set[int] = set()
+    list_marker = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d+[.)])\s+")
+    heading = re.compile(r"^#{1,6}\s+\S")
+    table_separator = re.compile(r"^\|?[\s:|-]+\|?$")
+    horizontal_rule = re.compile(r"^(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
+
+    for block in blocks:
+        line_numbers = block["line_numbers"]
+        if any(line_number < 1 or line_number > len(source_lines) for line_number in line_numbers):
+            raise ValueError("Citation repair block positions are invalid.")
+        if any(line_number - 1 in removed_lines or line_number - 1 in replaced_lines for line_number in line_numbers):
+            raise ValueError("Citation repair blocks overlap.")
+
+        replacement = repaired_by_id[block["block_id"]].strip()
+        replacement_lines = replacement.splitlines() if replacement else []
+        if replacement and (
+            len(replacement_lines) != 1
+            or any(not line.strip() for line in replacement_lines)
+            or (
+                block["kind"] == "list_item"
+                and any(list_marker.match(line) for line in replacement_lines)
+            )
+        ):
+            raise ValueError("A repaired block must remain one concise Markdown line.")
+
+        if replacement_lines and block["kind"] == "paragraph" and any(
+            heading.match(line.strip())
+            or list_marker.match(line)
+            or line.strip().startswith("|")
+            or table_separator.fullmatch(line.strip())
+            or horizontal_rule.fullmatch(line.strip())
+            for line in replacement_lines
+        ):
+            raise ValueError("A repaired paragraph cannot change into a structural Markdown block.")
+        if replacement_lines and block["kind"] == "table_row" and (
+            len(replacement_lines) != 1
+            or not replacement_lines[0].strip().startswith("|")
+            or table_separator.fullmatch(replacement_lines[0].strip())
+        ):
+            raise ValueError("A repaired table block must remain one data row.")
+        if replacement_lines and replacement_lines[0].lstrip().startswith("```"):
+            raise ValueError("A repaired block cannot introduce a Markdown code fence.")
+
+        start = line_numbers[0] - 1
+        if block["kind"] == "list_item" and replacement_lines:
+            marker_match = list_marker.match(source_lines[start])
+            if not marker_match:
+                raise ValueError("Original list item marker could not be preserved.")
+            marker = marker_match.group(0)
+            continuation_indent = " " * (len(marker_match.group("indent").expandtabs(4)) + 2)
+            replacement_lines = [
+                marker + replacement_lines[0].strip(),
+                *(continuation_indent + line.strip() for line in replacement_lines[1:]),
+            ]
+        replaced_lines[start] = replacement_lines
+        removed_lines.update(line_number - 1 for line_number in line_numbers[1:])
+        if not replacement_lines:
+            removed_lines.add(start)
+
+    merged_lines = []
+    for line_index, line in enumerate(source_lines):
+        if line_index in removed_lines:
+            continue
+        merged_lines.extend(replaced_lines.get(line_index, [line]))
+    return "\n".join(merged_lines).strip()
+
+
 def _repair_gemini_citations(
     question: str,
     context: str,
@@ -422,7 +550,21 @@ def _repair_gemini_citations(
     if not callable(repair_method):
         return None
     try:
-        repaired = repair_method(question, context, response)
+        blocks = _citation_repair_blocks(response, initial_diagnostics)
+        repair_request = json.dumps(
+            {
+                "blocks": [
+                    {
+                        "block_id": block["block_id"],
+                        "kind": block["kind"],
+                        "text": block["text"],
+                    }
+                    for block in blocks
+                ]
+            },
+            ensure_ascii=False,
+        )
+        repair_response = repair_method(question, context, repair_request)
     except ProviderError as exc:
         metadata = _citation_error_metadata(
             initial_diagnostics,
@@ -442,6 +584,40 @@ def _repair_gemini_citations(
             "Gemini could not repair the answer's source citations.",
             exc.retryable,
             metadata,
+        ) from exc
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        metadata = _citation_error_metadata(
+            initial_diagnostics,
+            repair_attempted=False,
+            repair_error_code="invalid_repair_input",
+        )
+        raise ProviderError(
+            "citation_repair_failed",
+            "Gemini citation repair could not be prepared safely.",
+            metadata=metadata,
+        ) from exc
+    try:
+        repaired = _apply_citation_repairs(response, repair_response, blocks)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        metadata = _citation_error_metadata(
+            initial_diagnostics,
+            repair_attempted=True,
+            repair_error_code="invalid_repair_format",
+        )
+        metadata["initial_diagnostics"] = _citation_error_metadata(
+            initial_diagnostics,
+            repair_attempted=False,
+        )
+        _log_citation_diagnostics(
+            "repair_failed",
+            initial_diagnostics,
+            repair_attempted=True,
+            repair_succeeded=False,
+        )
+        raise ProviderError(
+            "citation_repair_failed",
+            "Gemini returned an invalid citation-repair structure.",
+            metadata=metadata,
         ) from exc
     repaired_diagnostics = _citation_validation(repaired, sources)
     if repaired_diagnostics["valid"]:
