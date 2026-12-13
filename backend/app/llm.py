@@ -29,6 +29,11 @@ _DOCUMENT_REFERENCE_PATTERNS = (
         r"coverage|insurance papers?)\b",
         flags=re.IGNORECASE,
     ),
+    re.compile(
+        r"\b[\w][\w .()'-]{0,255}\.(?:pdf|docx?|pptx?|xlsx?|csv|txt|md|html?|rtf|"
+        r"ya?ml|json|xml|log|png|jpe?g|tiff?|bmp|webp)\b",
+        flags=re.IGNORECASE,
+    ),
     re.compile(r"\b(?:CLM|POL|CLAIM|POLICY)[-:# ]+[A-Z0-9][A-Z0-9-]*\b", flags=re.IGNORECASE),
 )
 _GENERAL_INSURANCE_CONCEPT = re.compile(

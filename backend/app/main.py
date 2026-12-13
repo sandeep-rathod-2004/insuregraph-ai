@@ -21,7 +21,7 @@ from .auth import current_user, ensure_auth_configuration, hash_password, issue_
 from .config import (
     APP_NAME, ASYNC_PROCESSING_THRESHOLD_MB, AUTH_ENABLED, CHAT_MIN_RELEVANCE_SCORE, CELERY_ENABLED,
     CORS_ORIGINS, DATABASE_AUTO_CREATE, DATABASE_URL, MAX_UPLOAD_FILES,
-    MAX_UPLOAD_MB, MAX_UPLOAD_REQUEST_MB, REDIS_URL,
+    MAX_UPLOAD_MB, MAX_UPLOAD_REQUEST_MB, RAG_MAX_CONTEXT_CHARS, REDIS_URL,
     RATE_LIMIT_PER_MINUTE, JWT_EXPIRE_MINUTES,
 )
 from .database import SessionLocal, get_db, initialize_database
@@ -281,6 +281,23 @@ def _get_chat_conversation(
 def _conversation_title(question: str) -> str:
     normalized = " ".join(question.split())
     return normalized[:117] + "..." if len(normalized) > 120 else normalized or "New chat"
+
+
+def _is_document_summary_question(question: str) -> bool:
+    return bool(re.search(
+        r"\b(?:summar(?:y|ize|ise|izing|ising)|overview|key\s+concepts?)\b",
+        question,
+        flags=re.IGNORECASE,
+    ))
+
+
+def _mentions_document_filename(question: str) -> bool:
+    return bool(re.search(
+        r"\b[\w][\w .()'-]{0,255}\.(?:pdf|docx?|pptx?|xlsx?|csv|txt|md|html?|rtf|ya?ml|json|xml|log|"
+        r"png|jpe?g|tiff?|bmp|webp)\b",
+        question,
+        flags=re.IGNORECASE,
+    ))
 
 
 def _chat_answer_type(generation_mode: str) -> str:
@@ -892,26 +909,68 @@ def chat(req: ChatRequest, user: User | None = Depends(current_user), db: Sessio
             answer, mode = generate_general_answer(req.question)
         else:
             chunks = chunks_for_owner(db, user.id if user else None, req.document_ids)
-            chunks = retriever.search(
-                req.question,
-                req.top_k,
-                chunks=chunks,
-                document_ids=req.document_ids,
-                owner_id=user.id if user else "public",
-            )
             effective_min_score = max(req.min_score, CHAT_MIN_RELEVANCE_SCORE)
-            answer_chunks = [
-                chunk for chunk in chunks
-                if chunk.get("score", 0.0) >= effective_min_score
-            ]
-            if answer_chunks:
+            filename_reference = _mentions_document_filename(req.question)
+            if filename_reference:
+                mentioned_names = {
+                    chunk["filename"].casefold()
+                    for chunk in chunks
+                    if chunk.get("filename")
+                    and chunk["filename"].casefold() in req.question.casefold()
+                }
+                chunks = [
+                    chunk for chunk in chunks
+                    if chunk.get("filename", "").casefold() in mentioned_names
+                ]
+
+            whole_document_summary = (
+                filename_reference
+                and bool(chunks)
+                and _is_document_summary_question(req.question)
+            )
+            if whole_document_summary:
+                answer_chunks = chunks
+                context_limit = req.max_context_chars
+                if context_limit is None:
+                    estimated_context_chars = sum(
+                        len(chunk["text"])
+                        + len(chunk["filename"])
+                        + len(chunk["id"])
+                        + 160
+                        for chunk in answer_chunks
+                    )
+                    context_limit = min(
+                        50000,
+                        max(RAG_MAX_CONTEXT_CHARS, estimated_context_chars),
+                    )
                 answer, mode = generate_answer(
                     req.question,
                     answer_chunks,
                     effective_min_score,
-                    req.max_context_chars,
+                    context_limit,
                     require_provider=True,
                 )
+            else:
+                chunks = retriever.search(
+                    req.question,
+                    req.top_k,
+                    chunks=chunks,
+                    document_ids=req.document_ids,
+                    owner_id=user.id if user else "public",
+                )
+                answer_chunks = [
+                    chunk for chunk in chunks
+                    if chunk.get("score", 0.0) >= effective_min_score
+                ]
+            if answer_chunks:
+                if not whole_document_summary:
+                    answer, mode = generate_answer(
+                        req.question,
+                        answer_chunks,
+                        effective_min_score,
+                        req.max_context_chars,
+                        require_provider=True,
+                    )
             else:
                 answer, mode = INSUFFICIENT_EVIDENCE_ANSWER, "insufficient_context"
     except ProviderError as exc:

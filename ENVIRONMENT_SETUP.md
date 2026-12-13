@@ -19,8 +19,13 @@ Copy `backend/.env.example` to `backend/.env`; keep the latter out of version co
 | `ASYNC_PROCESSING_THRESHOLD_MB` | Queue threshold for background uploads |
 | `RATE_LIMIT_PER_MINUTE` | Per-process API request limit; uploads are additionally capped |
 | `CORS_ORIGINS` | Comma-separated explicit allowed frontend origins |
-| `USE_SENTENCE_TRANSFORMERS` | Optional dense local embedding backend |
-| `CHROMA_PERSIST_DIR` | Optional persistent Chroma directory |
+| `USE_SENTENCE_TRANSFORMERS` | Optional dense local embedding backend; missing chunk vectors are encoded from durable PostgreSQL text at query time |
+| `CHROMA_PERSIST_DIR` | Optional persistent Chroma directory; production deployments need a persistent mounted volume for vectors to survive restarts |
+
+With the documented defaults (`USE_SENTENCE_TRANSFORMERS=false` and no
+`CHROMA_PERSIST_DIR`), chat retrieval uses TF-IDF over the authenticated
+PostgreSQL chunks. Chroma is optional; a missing or empty Chroma result falls
+back to those database chunks.
 | `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` | Optional Neo4j integration settings |
 
 The configured Gemini model `gemini-2.5-flash` is deprecated and automatically routes to `gemini-3.5-flash-lite` as of December 1, 2026; prefer setting the replacement directly. Google documents the [model and structured-output capabilities](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) and the [deprecation schedule](https://ai.google.dev/gemini-api/docs/deprecations).

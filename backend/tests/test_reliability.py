@@ -1,5 +1,7 @@
 import asyncio
 import json
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -23,6 +25,57 @@ from app.knowledge_graph import shortest_path, traverse
 from app.llm import generate_answer, is_document_specific_question
 from app.providers import OpenAIProvider
 from app.retrieval import Retriever
+
+
+def _synthetic_genai_chunk_texts():
+    rag_section = (
+        "Retrieval-Augmented Generation (RAG) combines retrieval with text generation. "
+        "Its key steps are to index a knowledge source, retrieve relevant passages for a "
+        "question, add those passages to the prompt, and generate an answer grounded in the "
+        "retrieved evidence. For example, an assistant can retrieve a policy paragraph before "
+        "answering a coverage question and cite that paragraph. "
+    )
+    filler = (
+        "These notes also cover language models, tokens, prompts, training, inference, and "
+        "responsible use of generative systems. "
+    )
+    texts = []
+    for index in range(33):
+        body = (
+            rag_section + filler * 8
+            if index == 16
+            else f"Section {index} discusses prompting, generative models, and examples. " + filler * 8
+        )
+        target_length = 693 if index < 11 else 692
+        texts.append((body * (target_length // len(body) + 1))[:target_length])
+    return texts
+
+
+def _persist_synthetic_genai_document(session_factory):
+    document_id = "synthetic-genai-notes-document"
+    texts = _synthetic_genai_chunk_texts()
+    with session_factory() as db:
+        db.add(Document(
+            id=document_id,
+            owner_id=None,
+            filename="Gen AI Notes.pdf",
+            characters=22847,
+            chunk_count=len(texts),
+            status="COMPLETED",
+        ))
+        db.add_all([
+            DocumentChunk(
+                id=f"synthetic-genai-notes-{index:02d}",
+                document_id=document_id,
+                owner_id=None,
+                chunk_index=index,
+                text=text,
+                metadata_json={"filename": "Gen AI Notes.pdf"},
+            )
+            for index, text in enumerate(texts)
+        ])
+        db.commit()
+    return document_id
 
 
 @pytest.fixture
@@ -89,6 +142,7 @@ def test_empty_retrieval_returns_insufficient_context():
         ("What is the deductible in my policy?", True),
         ("Does this policy cover flood damage?", True),
         ("What claim is assigned?", True),
+        ("Summarize the key concepts from Gen AI Notes.pdf.", True),
         ("What is the capital of France?", False),
     ],
 )
@@ -115,6 +169,199 @@ def test_tfidf_weak_policy_overlap_is_below_chat_relevance_floor():
 
     assert len(results) == 1
     assert results[0]["score"] < CHAT_MIN_RELEVANCE_SCORE
+
+
+def test_retrieval_uses_dense_embeddings_when_database_chunks_have_none():
+    class FakeEmbeddingModel:
+        def encode(self, texts):
+            return [
+                [1.0, 0.0]
+                if "rag" in text.casefold()
+                or {"retrieval", "augmented", "generation"}.issubset(set(text.casefold().split()))
+                else [0.0, 1.0]
+                for text in texts
+            ]
+
+    retriever = object.__new__(Retriever)
+    retriever.model = FakeEmbeddingModel()
+    retriever.chroma = None
+    results = retriever.search(
+        "What is RAG?",
+        chunks=[
+            {
+                "id": "dense-rag",
+                "document_id": "dense-doc",
+                "filename": "Gen AI Notes.pdf",
+                "chunk_index": 0,
+                "text": "Retrieval augmented generation grounds answers in evidence.",
+            },
+            {
+                "id": "dense-distractor",
+                "document_id": "dense-doc",
+                "filename": "Gen AI Notes.pdf",
+                "chunk_index": 1,
+                "text": "Prompt design and tokenization are separate concepts.",
+            },
+        ],
+    )
+
+    assert results[0]["id"] == "dense-rag"
+    assert results[0]["score"] == 1.0
+
+
+def test_empty_chroma_result_falls_back_to_durable_database_chunks():
+    class EmptyChroma:
+        metadata = {"hnsw:space": "cosine"}
+
+        def query(self, query_texts, **_kwargs):
+            return {"ids": [[] for _ in query_texts], "distances": [[] for _ in query_texts]}
+
+    retriever = object.__new__(Retriever)
+    retriever.model = None
+    retriever.chroma = EmptyChroma()
+    results = retriever.search(
+        "What is RAG?",
+        chunks=[{
+            "id": "db-rag",
+            "document_id": "durable-doc",
+            "filename": "Gen AI Notes.pdf",
+            "chunk_index": 0,
+            "text": "RAG means Retrieval Augmented Generation.",
+        }],
+        owner_id="test-owner",
+    )
+
+    assert [chunk["id"] for chunk in results] == ["db-rag"]
+    assert results[0]["score"] > 0
+
+
+def test_legacy_l2_chroma_distance_is_normalized_before_thresholding():
+    class L2Chroma:
+        metadata = {"hnsw:space": "l2"}
+
+        def query(self, query_texts, **_kwargs):
+            return {
+                "ids": [["legacy-vector"]],
+                "distances": [[1.0]],
+            }
+
+    retriever = object.__new__(Retriever)
+    retriever.model = None
+    retriever.chroma = L2Chroma()
+    results = retriever.search(
+        "What is RAG?",
+        chunks=[{
+            "id": "legacy-vector",
+            "document_id": "legacy-document",
+            "filename": "Gen AI Notes.pdf",
+            "chunk_index": 0,
+            "text": "Retrieval augmented generation.",
+        }],
+        owner_id="test-owner",
+    )
+
+    assert results[0]["score"] == 0.5
+
+
+def test_persisted_chroma_vectors_are_searchable_after_process_restart(tmp_path):
+    script = r'''
+import json
+import re
+import sys
+
+import chromadb
+from chromadb.api.types import EmbeddingFunction
+from app.retrieval import Retriever
+
+
+class TestEmbeddingFunction(EmbeddingFunction[list[str]]):
+    def __init__(self):
+        pass
+
+    def __call__(self, input):
+        vectors = []
+        for value in input:
+            terms = set(re.findall(r"\w+", value.casefold()))
+            matches = "rag" in terms or {"retrieval", "augmented", "generation"}.issubset(terms)
+            vectors.append([1.0, 0.0] if matches else [0.0, 1.0])
+        return vectors
+
+    @staticmethod
+    def name():
+        return "synthetic-rag-test"
+
+    @staticmethod
+    def build_from_config(_config):
+        return TestEmbeddingFunction()
+
+    def get_config(self):
+        return {}
+
+
+action, path = sys.argv[1:]
+client = chromadb.PersistentClient(path=path)
+embedding_function = TestEmbeddingFunction()
+chunks = [
+    {
+        "id": f"persistent-rag-chunk-{index:02d}",
+        "document_id": "persistent-rag-document",
+        "filename": "Gen AI Notes.pdf",
+        "chunk_index": index,
+        "text": (
+            "Retrieval augmented generation grounds answers in evidence."
+            if index == 16
+            else f"Prompt design and tokenization notes for section {index}."
+        ),
+        "owner_id": "synthetic-owner",
+    }
+    for index in range(33)
+]
+if action == "write":
+    collection = client.get_or_create_collection(
+        "insuregraph_chunks",
+        metadata={"hnsw:space": "cosine"},
+        embedding_function=embedding_function,
+    )
+    retriever = object.__new__(Retriever)
+    retriever.model = None
+    retriever.chroma = collection
+    retriever.add(chunks)
+else:
+    collection = client.get_collection(
+        "insuregraph_chunks",
+        embedding_function=embedding_function,
+    )
+    retriever = object.__new__(Retriever)
+    retriever.model = None
+    retriever.chroma = collection
+    results = retriever.search(
+        "What is RAG?",
+        chunks=chunks,
+        owner_id="synthetic-owner",
+    )
+    print(json.dumps([{"id": item["id"], "score": item["score"]} for item in results]))
+'''
+    store_path = tmp_path / "chroma-persistence"
+    environment = dict(__import__("os").environ)
+    environment["CHROMA_PERSIST_DIR"] = ""
+    environment["USE_SENTENCE_TRANSFORMERS"] = "false"
+    command = [sys.executable, "-c", script]
+    subprocess.run(
+        command + ["write", str(store_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    result = subprocess.run(
+        command + ["read", str(store_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+
+    assert json.loads(result.stdout) == [{"id": "persistent-rag-chunk-16", "score": 1.0}]
 
 
 def test_auth_enabled_requires_strong_jwt_secret(monkeypatch):
@@ -648,6 +895,103 @@ def test_document_question_with_weak_irrelevant_hit_returns_insufficient_context
     assert response.json()["answer_type"] == "insufficient_context"
     assert "do not contain sufficient relevant information" in response.json()["answer"]
     assert response.json()["sources"] == []
+
+
+def test_named_genai_document_query_retrieves_a_cited_rag_chunk(api_client, monkeypatch):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    document_id = _persist_synthetic_genai_document(session_factory)
+    main.retriever.model = None
+    main.retriever.chroma = None
+    question = (
+        "According to Gen AI Notes.pdf, explain Retrieval-Augmented Generation (RAG). "
+        "Include the key steps and an example mentioned in the document."
+    )
+    with session_factory() as db:
+        chunks = main.chunks_for_owner(db, None)
+    results = main.retriever.search(question, top_k=5, chunks=chunks, owner_id="public")
+    direct_results = main.retriever.search(
+        "What is Retrieval-Augmented Generation?",
+        top_k=5,
+        chunks=chunks,
+        owner_id="public",
+    )
+
+    assert len(chunks) == 33
+    assert len(results) == 5
+    assert [chunk["id"] for chunk in results] == [
+        "synthetic-genai-notes-16",
+        "synthetic-genai-notes-00",
+        "synthetic-genai-notes-01",
+        "synthetic-genai-notes-02",
+        "synthetic-genai-notes-03",
+    ]
+    assert {chunk["document_id"] for chunk in results} == {document_id}
+    assert results[0]["id"] == "synthetic-genai-notes-16"
+    assert results[0]["document_id"] == document_id
+    assert results[0]["score"] >= main.CHAT_MIN_RELEVANCE_SCORE
+    assert direct_results[0]["id"] == "synthetic-genai-notes-16"
+    assert direct_results[0]["score"] >= main.CHAT_MIN_RELEVANCE_SCORE
+
+    from app import llm
+
+    class FakeGemini:
+        name = "gemini"
+        configured = True
+
+        def answer(self, _question, context):
+            assert "chunk_id=synthetic-genai-notes-16" in context
+            return "RAG retrieves passages and grounds generated answers. [S1]"
+
+        def general_answer(self, *_args):
+            pytest.fail("A document-scoped query must not use general knowledge.")
+
+    monkeypatch.setattr(llm, "provider", FakeGemini())
+    response = client.post(
+        "/api/chat",
+        json={"question": question, "answer_mode": "auto"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["answer_type"] == "document_grounded"
+    assert payload["sources"][0]["document_id"] == document_id
+    assert payload["sources"][0]["chunk_id"] == "synthetic-genai-notes-16"
+    assert "[S1]" in payload["answer"]
+
+
+def test_named_document_summary_uses_all_chunks_with_valid_citations(api_client, monkeypatch):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    document_id = _persist_synthetic_genai_document(session_factory)
+    question = "Summarize the key concepts from Gen AI Notes.pdf and explain them with examples."
+
+    from app import llm
+
+    class FakeGemini:
+        name = "gemini"
+        configured = True
+
+        def answer(self, _question, context):
+            assert context.count("<evidence>") == 33
+            assert "chunk_id=synthetic-genai-notes-00" in context
+            assert "chunk_id=synthetic-genai-notes-32" in context
+            return "The notes explain RAG and related generative AI concepts. [S1] [S33]"
+
+        def general_answer(self, *_args):
+            pytest.fail("A named document summary must use uploaded document evidence.")
+
+    monkeypatch.setattr(llm, "provider", FakeGemini())
+    response = client.post(
+        "/api/chat",
+        json={"question": question, "answer_mode": "documents"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["answer_type"] == "document_grounded"
+    assert len(payload["sources"]) == 33
+    assert {source["document_id"] for source in payload["sources"]} == {document_id}
+    assert payload["sources"][0]["source_id"] == "S1"
+    assert payload["sources"][-1]["source_id"] == "S33"
 
 
 def test_chat_retrieval_never_uses_another_users_document_chunks(api_client, monkeypatch):

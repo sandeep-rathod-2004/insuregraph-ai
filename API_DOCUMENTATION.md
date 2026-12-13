@@ -44,6 +44,13 @@ Upload results are independent per file. A failure includes `error.error_code`, 
 
 Response includes `answer`, `answer_type`, `answer_label`, `generation_mode`, and ranked `sources` with source ID (`S1`), filename, chunk index, snippet, and score. General and insufficient-context responses have no document sources. `GET /api/chat/history` returns persisted history; conversation messages retain compatible generation modes and derive the answer type for older records.
 
+When a question names an uploaded filename, retrieval first scopes to matching
+documents owned by the authenticated user. A summary request for a named file
+uses its chunks within the bounded context budget; other document questions use
+hybrid vector/dense and TF-IDF retrieval. The relevance floor applies to ranked
+retrieval scores and is not lowered for summaries. Chroma misses fall back to
+the durable PostgreSQL chunks.
+
 ## Knowledge graph
 - `GET /api/graph`
 - `POST /api/graph/query` with `{"entity":"Acme","depth":3,"algorithm":"bfs"}` for BFS/DFS.
