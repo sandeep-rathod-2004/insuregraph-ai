@@ -46,10 +46,12 @@ Response includes `answer`, `answer_type`, `answer_label`, `generation_mode`, an
 
 Gemini answers with invalid or missing citations receive at most one repair
 request using the same evidence and source IDs; the repaired answer is validated
-again. If validation still fails, the API returns a structured `503` with
-safe diagnostics (`source_count`, found/unknown citation IDs, uncited-line
-status/count, and empty-response status). Generated answers and document text
-are not included in those diagnostics.
+again. Factual paragraphs, individual nested or numbered list items, and table
+data rows require their own ending citation. If validation still fails, the API
+returns a structured `503` with safe diagnostics (`source_count`,
+found/unknown citation IDs, uncited-line count and line/block positions, and
+empty-response status). Generated answers and document text are not included
+in those diagnostics.
 
 When a question names an uploaded filename, retrieval first scopes to matching
 documents owned by the authenticated user. A summary request for a named file

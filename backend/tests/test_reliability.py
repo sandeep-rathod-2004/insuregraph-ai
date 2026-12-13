@@ -1033,6 +1033,12 @@ def test_chat_exposes_safe_citation_diagnostics_without_answer_text(api_client, 
     assert detail["diagnostics"]["citation_ids_found"] == []
     assert detail["diagnostics"]["unknown_citation_ids"] == []
     assert detail["diagnostics"]["has_uncited_content_lines"] is True
+    assert detail["diagnostics"]["uncited_content_line_numbers"] == [1]
+    assert detail["diagnostics"]["uncited_content_blocks"] == [{
+        "block_index": 1,
+        "kind": "paragraph",
+        "line_numbers": [1],
+    }]
     assert detail["diagnostics"]["response_empty"] is False
     assert "Synthetic private answer text" not in response.text
     assert "Synthetic private repaired text" not in response.text

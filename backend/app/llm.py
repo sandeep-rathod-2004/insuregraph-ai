@@ -160,24 +160,39 @@ def _format_context(
     return "\n\n".join(blocks), sources
 
 
-def _citation_validation(answer: str | None, sources: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _citation_validation(
+    answer: str | None,
+    sources: dict[str, dict[str, Any]],
+    *,
+    require_trailing_citation: bool = True,
+) -> dict[str, Any]:
     text = answer if isinstance(answer, str) else ""
     response_empty = not text.strip()
     citation_pattern = re.compile(r"\[(S\d+)\]")
     table_separator = re.compile(r"^\|?[\s:|-]+\|?$")
-    list_marker = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
-    heading = re.compile(r"^(?:#{1,6}\s|(?:\*\*[^*]+\*\*:?)\s*$)")
-    blocks: list[list[str]] = []
-    current: list[str] = []
+    list_marker = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d+[.)])\s+")
+    heading = re.compile(r"^#{1,6}\s+\S")
+    horizontal_rule = re.compile(r"^(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
+    setext_heading = re.compile(r"^(?:=+|-{3,})$")
+    blocks: list[dict[str, Any]] = []
+    current_lines: list[str] = []
+    current_line_numbers: list[int] = []
     current_kind: str | None = None
+    current_indent = 0
     in_code_block = False
 
     def flush_block() -> None:
-        nonlocal current, current_kind
-        if current:
-            blocks.append(current)
-        current = []
+        nonlocal current_lines, current_line_numbers, current_kind, current_indent
+        if current_lines:
+            blocks.append({
+                "kind": current_kind,
+                "lines": current_lines,
+                "line_numbers": current_line_numbers,
+            })
+        current_lines = []
+        current_line_numbers = []
         current_kind = None
+        current_indent = 0
 
     lines = text.splitlines()
     for index, raw_line in enumerate(lines):
@@ -188,98 +203,161 @@ def _citation_validation(answer: str | None, sources: dict[str, dict[str, Any]])
             in_code_block = not in_code_block
             continue
         if in_code_block:
+            if current_kind is None:
+                current_kind = "code_block"
+            current_lines.append(line)
+            current_line_numbers.append(index + 1)
             continue
         if not stripped:
             flush_block()
             continue
-        if heading.match(stripped) or table_separator.fullmatch(stripped):
+        if (
+            index + 1 < len(lines)
+            and setext_heading.fullmatch(lines[index + 1].strip())
+            and not list_marker.match(line)
+        ):
+            flush_block()
+            continue
+        if (
+            heading.match(stripped)
+            or horizontal_rule.fullmatch(stripped)
+            or table_separator.fullmatch(stripped)
+        ):
             flush_block()
             continue
         if stripped.startswith("|"):
+            flush_block()
             if (
                 index + 1 < len(lines)
                 and table_separator.fullmatch(lines[index + 1].strip())
             ):
-                flush_block()
+                continue
+            blocks.append({
+                "kind": "table_row",
+                "lines": [line],
+                "line_numbers": [index + 1],
+            })
+            continue
+        marker_match = list_marker.match(line)
+        if marker_match:
+            flush_block()
+            current_lines = [line]
+            current_line_numbers = [index + 1]
+            current_kind = "list_item"
+            current_indent = len(marker_match.group("indent").expandtabs(4))
+            continue
+        if current_kind == "list_item":
+            line_indent = len(line) - len(line.lstrip(" \t"))
+            if line_indent > current_indent:
+                current_lines.append(line)
+                current_line_numbers.append(index + 1)
                 continue
             flush_block()
-            blocks.append([line])
-            continue
-        if list_marker.match(line):
-            flush_block()
-            current = [line]
-            current_kind = "list"
-            continue
-        if current_kind == "list" and line[:1].isspace():
-            current.append(line)
-            continue
-        if current_kind == "list":
-            flush_block()
-        current.append(line)
-        current_kind = "paragraph"
+        if current_kind is None:
+            current_kind = "paragraph"
+        current_lines.append(line)
+        current_line_numbers.append(index + 1)
     flush_block()
 
-    citation_ids_found: set[str] = set()
-    unknown_citation_ids: set[str] = set()
-    uncited_content_line_count = 0
+    citation_ids_found = set(citation_pattern.findall(text))
+    unknown_citation_ids = citation_ids_found.difference(sources)
+    uncited_content_line_numbers: set[int] = set()
+    uncited_content_blocks: list[dict[str, Any]] = []
     cited_content = False
-    for block in blocks:
-        block_text = "\n".join(block)
-        block_citations = set(citation_pattern.findall(block_text))
-        citation_ids_found.update(block_citations)
-        unknown_citation_ids.update(block_citations.difference(sources))
-        content_lines = []
-        block_uncited_sentence_count = 0
-        for line in block:
+    for block_index, block in enumerate(blocks, start=1):
+        block_lines = block["lines"]
+        block_text = "\n".join(block_lines)
+        content_line_numbers = []
+        for line_index, line in enumerate(block_lines):
             without_citations = citation_pattern.sub("", line)
-            without_citations = list_marker.sub("", without_citations)
             without_citations = re.sub(r"^\s*>\s?", "", without_citations)
-            if _normalized(without_citations.replace("|", " ")):
-                content_lines.append(line)
-        for index, line in enumerate(block):
-            if citation_pattern.search(line):
-                continue
-            without_citations = list_marker.sub("", line)
-            without_citations = re.sub(r"^\s*>\s?", "", without_citations)
-            if not _normalized(without_citations.replace("|", " ")):
-                continue
-            next_line_has_only_citation = False
-            if index + 1 < len(block):
-                next_line = block[index + 1]
-                next_citations = citation_pattern.findall(next_line)
-                next_content = citation_pattern.sub("", next_line)
-                next_content = list_marker.sub("", next_content)
-                next_content = re.sub(r"^\s*>\s?", "", next_content)
-                next_line_has_only_citation = bool(next_citations) and not _normalized(
-                    next_content.replace("|", " ")
-                )
-            if (
-                re.search(r"[.!?][\"')\]]*\s*$", without_citations)
-                and not next_line_has_only_citation
-            ):
-                block_uncited_sentence_count += 1
-        if not content_lines:
+            if block["kind"] == "list_item" and line_index == 0:
+                without_citations = list_marker.sub("", without_citations)
+            if block["kind"] == "table_row":
+                without_citations = without_citations.replace("|", " ")
+            if _normalized(without_citations):
+                content_line_numbers.append(block["line_numbers"][line_index])
+        if not content_line_numbers:
             continue
-        if block_citations.intersection(sources):
+
+        terminal_text = block_text.strip()
+        if block["kind"] == "table_row":
+            terminal_text = terminal_text.rstrip().removesuffix("|").rstrip()
+        terminal_match = re.search(
+            r"((?:\s*\[S\d+\])+)(?:[.!?])?\s*$",
+            terminal_text,
+        )
+        terminal_citations = (
+            set(citation_pattern.findall(terminal_match.group(1)))
+            if terminal_match
+            else set()
+        )
+        block_citations = set(citation_pattern.findall(block_text))
+        if not require_trailing_citation and block_citations.intersection(sources):
+            uncited_sentence_lines = []
+            for line_index, line in enumerate(block_lines):
+                if citation_pattern.search(line):
+                    continue
+                without_citations = re.sub(r"^\s*>\s?", "", line)
+                if block["kind"] == "list_item" and line_index == 0:
+                    without_citations = list_marker.sub("", without_citations)
+                if block["kind"] == "table_row":
+                    without_citations = without_citations.replace("|", " ")
+                if not _normalized(without_citations):
+                    continue
+                next_line_has_only_citation = False
+                if line_index + 1 < len(block_lines):
+                    next_line = block_lines[line_index + 1]
+                    next_content = citation_pattern.sub("", next_line)
+                    next_content = re.sub(r"^\s*>\s?", "", next_content)
+                    next_line_has_only_citation = (
+                        bool(citation_pattern.search(next_line))
+                        and not _normalized(next_content.replace("|", " "))
+                    )
+                if (
+                    re.search(r"[.!?][\"')\]]*\s*$", without_citations)
+                    and not next_line_has_only_citation
+                ):
+                    uncited_sentence_lines.append(block["line_numbers"][line_index])
+            if uncited_sentence_lines:
+                uncited_content_line_numbers.update(uncited_sentence_lines)
+                uncited_content_blocks.append({
+                    "block_index": block_index,
+                    "kind": block["kind"],
+                    "line_numbers": uncited_sentence_lines,
+                })
+            else:
+                cited_content = True
+            continue
+        valid_citations = terminal_citations if require_trailing_citation else block_citations
+        if valid_citations.intersection(sources):
             cited_content = True
-            uncited_content_line_count += block_uncited_sentence_count
         else:
-            uncited_content_line_count += len(content_lines)
+            uncited_content_line_numbers.update(content_line_numbers)
+            uncited_content_blocks.append({
+                "block_index": block_index,
+                "kind": block["kind"],
+                "line_numbers": content_line_numbers,
+            })
 
     citation_ids = sorted(citation_ids_found, key=lambda value: int(value[1:]))
     unknown_ids = sorted(unknown_citation_ids, key=lambda value: int(value[1:]))
+    uncited_line_numbers = sorted(uncited_content_line_numbers)
     diagnostics = {
         "source_count": len(sources),
         "citation_ids_found": citation_ids,
         "unknown_citation_ids": unknown_ids,
-        "has_uncited_content_lines": uncited_content_line_count > 0,
-        "uncited_content_line_count": uncited_content_line_count,
+        "has_uncited_content_lines": bool(uncited_line_numbers),
+        "uncited_content_line_count": len(uncited_line_numbers),
+        "uncited_content_line_numbers": uncited_line_numbers,
+        "uncited_content_block_count": len(uncited_content_blocks),
+        "uncited_content_blocks": uncited_content_blocks,
         "response_empty": response_empty,
         "valid": (
             not response_empty
             and cited_content
             and not unknown_ids
-            and uncited_content_line_count == 0
+            and not uncited_line_numbers
             and not in_code_block
         ),
     }
@@ -296,7 +374,8 @@ def _log_citation_diagnostics(
     logger.warning(
         "Citation validation %s: source_count=%d citation_ids_found=%s "
         "unknown_citation_ids=%s has_uncited_content_lines=%s "
-        "uncited_content_line_count=%d response_empty=%s repair_attempted=%s "
+        "uncited_content_line_count=%d uncited_content_blocks=%s "
+        "response_empty=%s repair_attempted=%s "
         "repair_succeeded=%s",
         event,
         diagnostics["source_count"],
@@ -304,6 +383,7 @@ def _log_citation_diagnostics(
         diagnostics["unknown_citation_ids"],
         diagnostics["has_uncited_content_lines"],
         diagnostics["uncited_content_line_count"],
+        diagnostics["uncited_content_blocks"],
         diagnostics["response_empty"],
         repair_attempted,
         repair_succeeded,
@@ -441,7 +521,11 @@ def generate_answer(
         response = ""
     if isinstance(response, str) and _INSUFFICIENT_EVIDENCE_MARKER.fullmatch(response):
         return INSUFFICIENT_EVIDENCE_ANSWER, "insufficient_context"
-    diagnostics = _citation_validation(response, sources)
+    diagnostics = _citation_validation(
+        response,
+        sources,
+        require_trailing_citation=provider.name == "gemini",
+    )
     if not diagnostics["valid"]:
         _log_citation_diagnostics(
             "rejected",

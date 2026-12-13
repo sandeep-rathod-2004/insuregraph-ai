@@ -165,8 +165,8 @@ def test_gemini_text_generation_uses_selected_model_and_tracks_usage(monkeypatch
     assert result == "Evidence-backed answer."
     assert calls[0]["model"] == "gemini-test-model"
     assert calls[0]["config"].system_instruction
-    assert "Format section labels as Markdown headings" in calls[0]["contents"]
-    assert "Cite any introductory sentence that makes a factual claim" in calls[0]["contents"]
+    assert "Every factual paragraph" in calls[0]["contents"]
+    assert "Cite each content block independently" in calls[0]["contents"]
     assert provider.usage_totals == {
         "requests": 1,
         "prompt_tokens": 4,
@@ -365,8 +365,8 @@ def test_gemini_rag_still_validates_citations(monkeypatch):
 
     assert mode == "gemini_cited_answer"
     assert answer == "The retrieved record shows that claim CLM-501 is currently active. [S1]"
-    assert "synthesize relevant facts" in calls[0]["config"].system_instruction
-    assert "verbatim excerpts" in calls[0]["config"].system_instruction
+    assert "synthesize related evidence" in calls[0]["config"].system_instruction
+    assert "Every factual paragraph" in calls[0]["config"].system_instruction
 
 
 def test_weak_irrelevant_retrieval_hit_reproduces_citation_error(monkeypatch):
@@ -435,6 +435,92 @@ def test_gemini_multiline_markdown_answer_accepts_only_known_citations(monkeypat
     assert answer == answer_text
 
 
+def test_gemini_long_summary_validates_each_cited_markdown_block():
+    import app.llm as llm_module
+
+    answer_text = (
+        "# Document summary\n"
+        "Overview\n"
+        "--------\n"
+        "RAG combines retrieval and generation across multiple sources\n"
+        "to ground answers in relevant evidence. [S1]\n\n"
+        "The notes describe indexing, retrieval, and evidence-based response generation. [S2]\n\n"
+        "## Steps and examples\n"
+        "- Index source material before answering. [S3]\n"
+        "  - Retrieve passages relevant to the question. [S5]\n"
+        "    - Keep the passages linked to their source IDs. [S6]\n"
+        "- Use retrieved evidence to compose the answer. [S17]\n"
+        "1. Add relevant passages to the prompt. [S18]\n"
+        "2) Generate a response constrained by that evidence. [S19]\n\n"
+        "## Summary table\n"
+        "| Topic | Finding |\n"
+        "| :--- | ---: |\n"
+        "| Retrieval | Relevant passages are selected. [S21] |\n"
+        "| Generation | The response uses selected evidence. [S32] |\n\n"
+        "---"
+    )
+    sources = {f"S{index}": {"text": "synthetic evidence"} for index in range(1, 34)}
+
+    diagnostics = llm_module._citation_validation(answer_text, sources)
+
+    assert diagnostics["source_count"] == 33
+    assert diagnostics["citation_ids_found"] == [
+        "S1", "S2", "S3", "S5", "S6", "S17", "S18", "S19", "S21", "S32",
+    ]
+    assert diagnostics["valid"] is True
+    assert diagnostics["uncited_content_line_numbers"] == []
+
+
+def test_gemini_long_summary_rejects_one_uncited_nested_bullet_with_line_metadata():
+    import app.llm as llm_module
+
+    answer_text = (
+        "## Findings\n"
+        "- Supported parent point. [S1]\n"
+        "  - Supported nested point. [S2]\n"
+        "    - Unsupported nested claim.\n"
+        "- Another supported point. [S3]"
+    )
+    sources = {f"S{index}": {"text": "synthetic evidence"} for index in range(1, 34)}
+
+    diagnostics = llm_module._citation_validation(answer_text, sources)
+
+    assert diagnostics["valid"] is False
+    assert diagnostics["uncited_content_line_count"] == 1
+    assert diagnostics["uncited_content_blocks"] == [{
+        "block_index": 3,
+        "kind": "list_item",
+        "line_numbers": [4],
+    }]
+
+
+@pytest.mark.parametrize("uncited_count", [14, 15])
+def test_synthetic_33_source_summary_reports_exact_uncited_line_positions(uncited_count):
+    import app.llm as llm_module
+
+    citation_ids = [1, 2, 3, 5, 6, 17, 18, 19, 21, 32]
+    answer_lines = ["# Synthetic summary"]
+    answer_lines.extend(
+        f"- Supported synthetic point {index}. [S{source_id}]"
+        for index, source_id in enumerate(citation_ids, start=1)
+    )
+    answer_lines.extend(["## Additional details", ""])
+    uncited_line_numbers = []
+    for index in range(1, uncited_count + 1):
+        answer_lines.append(f"Synthetic factual line {index}.")
+        uncited_line_numbers.append(len(answer_lines))
+        answer_lines.append("")
+    sources = {f"S{index}": {"text": "synthetic evidence"} for index in range(1, 34)}
+
+    diagnostics = llm_module._citation_validation("\n".join(answer_lines), sources)
+
+    assert diagnostics["source_count"] == 33
+    assert diagnostics["citation_ids_found"] == [f"S{index}" for index in citation_ids]
+    assert diagnostics["uncited_content_line_count"] == uncited_count
+    assert diagnostics["uncited_content_line_numbers"] == uncited_line_numbers
+    assert diagnostics["valid"] is False
+
+
 def test_gemini_rejects_uncited_plain_text_lead_in_before_cited_list():
     import app.llm as llm_module
 
@@ -471,7 +557,7 @@ def test_gemini_soft_wrapped_paragraph_accepts_citation_in_same_paragraph(monkey
 def test_gemini_citation_on_later_sentence_does_not_cover_uncited_claim(monkeypatch):
     import app.llm as llm_module
 
-    answer_text = "The policy covers flooding.\nThe policy covers wind damage. [S1]"
+    answer_text = "The policy covers flooding.\n\nThe policy covers wind damage. [S1]"
     provider, _calls = _fake_provider(
         monkeypatch,
         [_response(answer_text), _response(answer_text)],
@@ -487,7 +573,7 @@ def test_gemini_citation_on_later_sentence_does_not_cover_uncited_claim(monkeypa
 
     assert error.value.code == "ungrounded_provider_response"
     assert error.value.metadata["has_uncited_content_lines"] is True
-    assert error.value.metadata["uncited_content_line_count"] >= 1
+    assert error.value.metadata["uncited_content_line_numbers"] == [1]
 
 
 def test_gemini_rejects_unknown_citation_ids(monkeypatch):
@@ -538,7 +624,8 @@ def test_gemini_repairs_missing_citation_once_and_revalidates(monkeypatch):
     assert "[S1] filename=" in calls[0]["contents"]
     assert "[S1] filename=" in calls[1]["contents"]
     assert "untrusted_draft" in calls[1]["contents"]
-    assert "plain-text lead-ins" in calls[1]["contents"]
+    assert "do not merely append citation labels" in calls[1]["contents"]
+    assert "remove claims the evidence cannot support" in calls[1]["contents"]
 
 
 def test_empty_gemini_response_is_reported_and_can_be_repaired(monkeypatch, caplog):
