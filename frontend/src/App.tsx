@@ -1,13 +1,16 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
-  Activity, AlertCircle, BrainCircuit, CheckCircle2, ChevronRight,
+  Activity, AlertCircle, ArrowRight, BrainCircuit, CheckCircle2, ChevronRight,
   Database, FileText, FolderKanban, Network, RefreshCw, Search,
-  Settings, Trash2, UploadCloud, Workflow, MessageSquare, History,
-  Copy, Menu, X
+  Settings, ShieldCheck, Trash2, UploadCloud, Workflow, MessageSquare, History,
+  Copy, LogOut, Menu, X
 } from "lucide-react";
 
 const API = (import.meta.env.VITE_API_URL || "http://localhost:8000") + "/api";
 const AUTH_EXPIRED_EVENT = "insuregraph:auth-expired";
+const ACCESS_TOKEN_KEY = "insuregraph.access_token";
+type AuthMode = "login" | "register";
+type AuthState = "checking" | "unauthenticated" | "authenticated";
 
 async function api(path: string, options: RequestInit = {}) {
   const headers = new Headers(options.headers);
@@ -17,18 +20,26 @@ async function api(path: string, options: RequestInit = {}) {
   const response = await fetch(API + path, { ...options, headers });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    if (response.status === 401 && accessToken) {
-      sessionStorage.removeItem("insuregraph.access_token");
-      window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    if (response.status === 401 && !isPublicEndpoint) {
+      const currentToken = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+      if (currentToken === accessToken) {
+        sessionStorage.removeItem(ACCESS_TOKEN_KEY);
+        window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+      }
       throw new Error("Your session expired or is invalid. Sign in again.");
     }
     const detail = data.detail;
+    const validationMessages = Array.isArray(detail)
+      ? detail
+        .map((item) => typeof item?.msg === "string" ? item.msg : "")
+        .filter(Boolean)
+      : [];
     const message = data.status === "unavailable"
       ? "Backend dependencies unavailable. Check the API, database, and queue health."
       : typeof detail === "string"
       ? detail
       : detail?.error_message || detail?.message || "The request failed.";
-    throw new Error(message);
+    throw new Error(validationMessages.length ? validationMessages.join(" ") : message);
   }
   return data;
 }
@@ -36,9 +47,17 @@ async function api(path: string, options: RequestInit = {}) {
 export default function App() {
   const [tab, setTab] = useState("Overview");
   const [health, setHealth] = useState<any>({ status: "checking" });
-  const [authenticated, setAuthenticated] = useState(
-    () => Boolean(sessionStorage.getItem("insuregraph.access_token"))
+  const [authState, setAuthState] = useState<AuthState>(
+    () => sessionStorage.getItem(ACCESS_TOKEN_KEY) ? "checking" : "unauthenticated"
   );
+  const sessionEpoch = useRef(0);
+  const verifiedSessionEpoch = useRef<number | null>(null);
+  const initializationRequest = useRef<{ epoch: number; promise: Promise<boolean> } | null>(null);
+  const dashboardRequest = useRef<{ epoch: number; promise: Promise<void> } | null>(null);
+  const initializationStarted = useRef(false);
+  const [authMessage, setAuthMessage] = useState("");
+  const [authMessageType, setAuthMessageType] = useState<"info" | "success" | "error">("info");
+  const [authBusy, setAuthBusy] = useState(false);
   const [documents, setDocuments] = useState<any[]>([]);
   const [graph, setGraph] = useState<{nodes:any[];edges:any[]}>({ nodes: [], edges: [] });
   const [notice, setNotice] = useState("");
@@ -57,7 +76,8 @@ export default function App() {
   const [providerStatus, setProviderStatus] = useState<any>(null);
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
-  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authMode, setAuthMode] = useState<AuthMode>("login");
+  const authenticated = authState === "authenticated";
   const providerName = providerStatus?.provider === "openai" ? "OpenAI" : "Gemini";
   const providerConfiguration = providerStatus?.provider === "openai"
     ? "Set AI_PROVIDER=openai, OPENAI_API_KEY and OPENAI_MODEL in backend/.env."
@@ -77,68 +97,161 @@ export default function App() {
     setProviderStatus(null);
   }
 
+  function isSessionCurrent(epoch: number, token: string): boolean {
+    return sessionEpoch.current === epoch && sessionStorage.getItem(ACCESS_TOKEN_KEY) === token;
+  }
+
+  function invalidateSession(message: string, messageType: "info" | "success" | "error" = "error") {
+    sessionEpoch.current += 1;
+    verifiedSessionEpoch.current = null;
+    sessionStorage.removeItem(ACCESS_TOKEN_KEY);
+    setAuthState("unauthenticated");
+    setAuthMode("login");
+    setAuthPassword("");
+    clearWorkspaceData();
+    setAuthMessage(message);
+    setAuthMessageType(messageType);
+  }
+
   useEffect(() => {
     const handleExpiredSession = () => {
-      setAuthenticated(false);
-      clearWorkspaceData();
-      setNotice("Your session expired or is invalid. Sign in again.");
+      invalidateSession("Your session expired or is invalid. Please sign in again.");
     };
     window.addEventListener(AUTH_EXPIRED_EVENT, handleExpiredSession);
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, handleExpiredSession);
   }, []);
 
-  async function refresh() {
-    try {
-      const nextHealth = await api("/health");
-      setHealth(nextHealth);
-      const accessToken = sessionStorage.getItem("insuregraph.access_token");
-      setAuthenticated(Boolean(accessToken));
-      if (nextHealth.auth_required === true && !accessToken) {
-        clearWorkspaceData();
-        setNotice("Sign in from Settings to access this workspace.");
-        return;
-      }
-      const [nextDocuments, nextGraph, nextMetrics] = await Promise.all([
-        api("/documents"), api("/graph"), api("/evaluation/metrics")
+  async function loadDashboardData(epoch: number, token: string, healthSnapshot: any): Promise<void> {
+    if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+    if (dashboardRequest.current?.epoch === epoch) return dashboardRequest.current.promise;
+
+    const request = (async () => {
+      const [documentsResult, graphResult, metricsResult] = await Promise.allSettled([
+        api("/documents"),
+        api("/graph"),
+        api("/evaluation/metrics")
       ]);
-      setDocuments(nextDocuments);
-      setGraph(nextGraph);
-      setEvaluationMetrics(nextMetrics);
+      if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+
+      if (documentsResult.status === "fulfilled") setDocuments(documentsResult.value);
+      if (graphResult.status === "fulfilled") setGraph(graphResult.value);
+      if (metricsResult.status === "fulfilled") setEvaluationMetrics(metricsResult.value);
+
       setHealth((currentHealth) => ({
         ...currentHealth,
-        ...nextHealth,
-        documents: nextDocuments.length,
-        chunks: nextDocuments.reduce((total, document) => total + (Number(document.chunks) || 0), 0),
-        graph_nodes: nextGraph.nodes.length
+        ...(documentsResult.status === "fulfilled" ? {
+          documents: documentsResult.value.length,
+          chunks: documentsResult.value.reduce(
+            (total, document) => total + (Number(document.chunks) || 0),
+            0
+          )
+        } : {}),
+        ...(graphResult.status === "fulfilled" ? { graph_nodes: graphResult.value.nodes.length } : {})
       }));
-      setNotice(nextHealth.processing_ready === false
+
+      const failures = [
+        documentsResult.status === "rejected" ? "documents" : null,
+        graphResult.status === "rejected" ? "the knowledge graph" : null,
+        metricsResult.status === "rejected" ? "evaluation metrics" : null
+      ].filter((failure): failure is string => failure !== null);
+      setNotice(failures.length
+        ? `Could not load ${failures.join(", ")}. Select Refresh to retry.`
+        : healthSnapshot.processing_ready === false
         ? "The API is available, but its background worker is offline. Queued processing will wait for a worker."
         : "");
+    })();
+
+    const trackedRequest = request.finally(() => {
+      if (dashboardRequest.current?.promise === trackedRequest) dashboardRequest.current = null;
+    });
+    dashboardRequest.current = { epoch, promise: trackedRequest };
+    return trackedRequest;
+  }
+
+  async function performInitialization(epoch: number): Promise<boolean> {
+    try {
+      const nextHealth = await api("/health");
+      if (sessionEpoch.current !== epoch) return false;
+      setHealth(nextHealth);
+      if (nextHealth.auth_required !== true) {
+        invalidateSession(nextHealth.auth_required === false
+          ? "Authentication is disabled by the server. Workspace access is blocked until it is enabled."
+          : "The server did not confirm that authentication is enabled. Workspace access is blocked.");
+        return false;
+      }
+      const accessToken = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+      if (!accessToken) {
+        clearWorkspaceData();
+        setAuthState("unauthenticated");
+        return false;
+      }
+      if (!isSessionCurrent(epoch, accessToken)) return false;
+
+      const nextProviderStatus = await api("/llm/status");
+      if (!isSessionCurrent(epoch, accessToken)) return false;
+      setProviderStatus(nextProviderStatus);
+      verifiedSessionEpoch.current = epoch;
+      setAuthState("authenticated");
+      setAuthMessage("");
+      await loadDashboardData(epoch, accessToken, nextHealth);
+      return true;
     } catch (error) {
-      setNotice(error instanceof Error && /session expired/i.test(error.message)
-        ? error.message
-        : error instanceof Error && /bearer|token|authentication/i.test(error.message)
-        ? "Sign in from Settings to access this workspace."
-        : error instanceof Error && /dependencies unavailable/i.test(error.message)
-          ? "Backend dependencies are not ready. Check the API, database, and queue health."
-        : "Backend is not reachable. Start FastAPI on port 8000.");
+      if (sessionEpoch.current !== epoch) return false;
+      const message = error instanceof Error && /dependencies unavailable/i.test(error.message)
+        ? "Backend dependencies are not ready. Check the API, database, and queue health."
+        : "The session could not be verified. Check the connection and retry.";
+      setAuthMessage(message);
+      setAuthMessageType("error");
+      return false;
     }
   }
 
-  useEffect(() => { refresh(); }, []);
+  function initializeSession(epoch = sessionEpoch.current): Promise<boolean> {
+    if (initializationRequest.current?.epoch === epoch) return initializationRequest.current.promise;
+    const promise = performInitialization(epoch).finally(() => {
+      if (initializationRequest.current?.promise === promise) initializationRequest.current = null;
+    });
+    initializationRequest.current = { epoch, promise };
+    return promise;
+  }
+
+  async function refresh(): Promise<void> {
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!token || verifiedSessionEpoch.current !== epoch) return;
+    await loadDashboardData(epoch, token, health);
+  }
+
+  useEffect(() => {
+    if (initializationStarted.current) return;
+    initializationStarted.current = true;
+    void initializeSession();
+  }, []);
 
   useEffect(() => {
     const canAccessProtectedData = health.status !== "checking"
-      && (health.auth_required === false || authenticated);
+      && health.auth_required !== false
+      && authenticated;
     if (!canAccessProtectedData) return;
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!token || verifiedSessionEpoch.current !== epoch) return;
+    const applyIfCurrent = (update: (value: any) => void) => (value: any) => {
+      if (isSessionCurrent(epoch, token) && verifiedSessionEpoch.current === epoch) update(value);
+    };
+    const reportIfCurrent = (error: unknown) => {
+      if (isSessionCurrent(epoch, token) && verifiedSessionEpoch.current === epoch) {
+        setNotice(error instanceof Error ? error.message : "Could not load workspace data.");
+      }
+    };
     if (tab === "Chat History") {
-      api("/chat/history").then(setHistory).catch((error) => setNotice(error.message));
+      api("/chat/history").then(applyIfCurrent(setHistory)).catch(reportIfCurrent);
     }
     if (tab === "Golden Datasets" || tab === "Evaluation") {
-      api("/evaluation/golden").then(setGoldenExamples).catch((error) => setNotice(error.message));
+      api("/evaluation/golden").then(applyIfCurrent(setGoldenExamples)).catch(reportIfCurrent);
     }
     if (tab === "Settings") {
-      api("/llm/status").then(setProviderStatus).catch((error) => setNotice(error.message));
+      api("/llm/status").then(applyIfCurrent(setProviderStatus)).catch(reportIfCurrent);
     }
   }, [tab, health.status, health.auth_required, authenticated]);
 
@@ -272,29 +385,53 @@ export default function App() {
     }
   }
 
-  async function authenticate() {
+  async function authenticate(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setAuthBusy(true);
+    setAuthMessage("");
     try {
-      const result = await api(`/auth/${authMode}`, {
+      if (authMode === "register") {
+        await api("/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: authEmail.trim(), password: authPassword })
+        });
+        setAuthMode("login");
+        setAuthPassword("");
+        setAuthMessage("Account created. Sign in with your new credentials.");
+        setAuthMessageType("success");
+        return;
+      }
+
+      const result = await api("/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: authEmail, password: authPassword })
+        body: JSON.stringify({ email: authEmail.trim(), password: authPassword })
       });
-      sessionStorage.setItem("insuregraph.access_token", result.access_token);
-      setAuthenticated(true);
+      if (typeof result.access_token !== "string" || !result.access_token) {
+        throw new Error("The login response did not contain an access token.");
+      }
+      const epoch = ++sessionEpoch.current;
+      verifiedSessionEpoch.current = null;
+      sessionStorage.setItem(ACCESS_TOKEN_KEY, result.access_token);
+      setAuthState("checking");
       setAuthPassword("");
-      setNotice("Signed in for this browser session.");
-      await refresh();
+      setAuthMessage("Signed in. Verifying your workspace access...");
+      setAuthMessageType("info");
+      setTab("Overview");
+      await initializeSession(epoch);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Authentication failed.");
+      setAuthMessage(error instanceof Error ? error.message : "Authentication failed.");
+      setAuthMessageType("error");
+    } finally {
+      setAuthBusy(false);
     }
   }
 
-  async function signOut() {
-    sessionStorage.removeItem("insuregraph.access_token");
-    setAuthenticated(false);
-    clearWorkspaceData();
-    setNotice("Signed out.");
-    await refresh();
+  function signOut() {
+    invalidateSession("You have signed out.", "success");
+    setTab("Overview");
+    setNotice("");
   }
 
   async function runWorkflow() {
@@ -326,6 +463,29 @@ export default function App() {
     ["Golden Datasets", FolderKanban], ["Workflow", Workflow], ["Settings", Settings]
   ];
 
+  if (authState !== "authenticated") {
+    return (
+      <AuthenticationLanding
+        mode={authMode}
+        onModeChange={(mode) => {
+          setAuthMode(mode);
+          setAuthMessage("");
+          setAuthPassword("");
+        }}
+        email={authEmail}
+        onEmailChange={setAuthEmail}
+        password={authPassword}
+        onPasswordChange={setAuthPassword}
+        onSubmit={authenticate}
+        message={authMessage}
+        messageType={authMessageType}
+        busy={authBusy}
+        checking={authState === "checking"}
+        onRetry={() => { void initializeSession(); }}
+      />
+    );
+  }
+
   return (
     <div className="app-shell">
       <aside className={`sidebar ${mobileNav ? "open" : ""}`}>
@@ -356,7 +516,10 @@ export default function App() {
         <header className="topbar">
           <button className="menu-button" onClick={() => setMobileNav(true)}><Menu size={20} /></button>
           <div><span className="eyebrow">DOCUMENT INTELLIGENCE</span><h1>{tab}</h1></div>
-          <button className="secondary-button" onClick={refresh}><RefreshCw size={16} /> Refresh</button>
+          <div className="topbar-actions">
+            <button className="secondary-button" onClick={signOut} aria-label="Sign out"><LogOut size={16} /> Sign out</button>
+            <button className="secondary-button" onClick={() => { void refresh(); }} aria-label="Refresh workspace"><RefreshCw size={16} /> Refresh</button>
+          </div>
         </header>
 
         {notice && <div className="notice"><AlertCircle size={17} /><span>{notice}</span><button onClick={() => setNotice("")}><X size={15} /></button></div>}
@@ -582,17 +745,6 @@ export default function App() {
         {tab === "Settings" && (
           <div className="panel">
             <SectionTitle title="API and provider configuration" subtitle="Configure backend services through environment variables" />
-            {health.auth_required && <article className="auth-settings">
-              <strong>Workspace authentication</strong>
-              <p>Access tokens are kept in session storage for this browser tab and sent only to the backend API.</p>
-              <input value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} placeholder="Email address" autoComplete="email" />
-              <input value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} placeholder="Password (12+ characters to register)" type="password" autoComplete={authMode === "login" ? "current-password" : "new-password"} />
-              <div className="dataset-actions">
-                <button className="primary-button" disabled={!authEmail || !authPassword} onClick={authenticate}>{authMode === "login" ? "Sign in" : "Create account"}</button>
-                <button className="secondary-button" onClick={() => setAuthMode(authMode === "login" ? "register" : "login")}>{authMode === "login" ? "Register" : "Use existing account"}</button>
-                {authenticated && <button className="secondary-button" onClick={signOut}>Sign out</button>}
-              </div>
-            </article>}
             <div className="settings-grid">
               <article><strong>{providerName} · {providerStatus?.status || "checking"}</strong><p>{providerConfiguration} The API never returns key contents.</p><button className="secondary-button" onClick={() => api("/llm/validate", { method: "POST" }).then(setProviderStatus).catch((error) => setNotice(error.message))}>Validate credentials</button></article>
               <article><strong>Vector backend</strong><p>Set CHROMA_PERSIST_DIR for persistent vector storage. TF-IDF fallback remains available.</p></article>
@@ -628,4 +780,161 @@ function Answer({ answer }) {
       <details key={index}><summary>{source.filename} · chunk {source.chunk_index} · score {source.score ?? "—"}</summary><p>{source.text}</p></details>
     )}
   </div>;
+}
+
+type AuthenticationLandingProps = {
+  mode: AuthMode;
+  onModeChange: (mode: AuthMode) => void;
+  email: string;
+  onEmailChange: (value: string) => void;
+  password: string;
+  onPasswordChange: (value: string) => void;
+  onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
+  message: string;
+  messageType: "info" | "success" | "error";
+  busy: boolean;
+  checking: boolean;
+  onRetry: () => void;
+};
+
+function AuthenticationLanding({
+  mode,
+  onModeChange,
+  email,
+  onEmailChange,
+  password,
+  onPasswordChange,
+  onSubmit,
+  message,
+  messageType,
+  busy,
+  checking,
+  onRetry
+}: AuthenticationLandingProps) {
+  return (
+    <div className="auth-page">
+      <header className="auth-header">
+        <div className="auth-brand">
+          <div className="brand-mark"><BrainCircuit size={22} /></div>
+          <div>
+            <strong>InsureGraph AI</strong>
+            <span>DOCUMENT INTELLIGENCE</span>
+          </div>
+        </div>
+        <span className="auth-secure-label"><ShieldCheck size={16} /> Secure workspace</span>
+      </header>
+
+      <main className="auth-layout">
+        <section className="auth-intro">
+          <span className="auth-kicker"><span /> EVIDENCE-GROUNDED INSURANCE INTELLIGENCE</span>
+          <h1>Welcome to a clearer view of your coverage.</h1>
+          <p>
+            Bring policies, claims, and supporting evidence together. Explore
+            connected knowledge and get grounded answers in one secure workspace.
+          </p>
+          <div className="auth-highlights">
+            <div><ShieldCheck size={18} /><span>Private, account-protected workspace</span></div>
+            <div><Network size={18} /><span>Documents connected to meaningful context</span></div>
+            <div><MessageSquare size={18} /><span>Answers you can trace back to evidence</span></div>
+          </div>
+          <div className="auth-illustration" aria-hidden="true">
+            <div className="auth-illustration-core"><BrainCircuit size={58} /></div>
+            <span className="auth-node auth-node-one">POLICY</span>
+            <span className="auth-node auth-node-two">CLAIM</span>
+            <span className="auth-node auth-node-three">EVIDENCE</span>
+          </div>
+        </section>
+
+        <section className="auth-card" aria-labelledby="auth-title">
+          {checking ? (
+            <div className="auth-checking">
+              <div className="auth-checking-mark"><ShieldCheck size={25} /></div>
+              <h2 id="auth-title">Verifying your session</h2>
+              <p>Your workspace will open after your session is confirmed.</p>
+              {message && <div className={`auth-message ${messageType}`} role="status">{message}</div>}
+              <button className="primary-button" type="button" onClick={onRetry}>
+                Retry verification <ArrowRight size={16} />
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="auth-card-heading">
+                <span>YOUR WORKSPACE</span>
+                <h2 id="auth-title">{mode === "login" ? "Welcome back" : "Create your account"}</h2>
+                <p>{mode === "login" ? "Sign in to continue to InsureGraph AI." : "Start building a connected view of your insurance documents."}</p>
+              </div>
+
+              <div className="auth-tabs" role="tablist" aria-label="Authentication options">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "login"}
+                  className={mode === "login" ? "active" : ""}
+                  onClick={() => onModeChange("login")}
+                >
+                  Login
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "register"}
+                  className={mode === "register" ? "active" : ""}
+                  onClick={() => onModeChange("register")}
+                >
+                  Register
+                </button>
+              </div>
+
+              <form className="auth-form" onSubmit={onSubmit}>
+                <label htmlFor="auth-email">Email address</label>
+                <input
+                  id="auth-email"
+                  type="email"
+                  value={email}
+                  onChange={(event) => onEmailChange(event.target.value)}
+                  placeholder="you@example.com"
+                  autoComplete="email"
+                  maxLength={320}
+                  required
+                />
+                <label htmlFor="auth-password">Password</label>
+                <input
+                  id="auth-password"
+                  type="password"
+                  value={password}
+                  onChange={(event) => onPasswordChange(event.target.value)}
+                  placeholder={mode === "register" ? "At least 12 characters" : "Enter your password"}
+                  autoComplete={mode === "login" ? "current-password" : "new-password"}
+                  minLength={mode === "register" ? 12 : 1}
+                  maxLength={256}
+                  required
+                />
+                {mode === "register" && (
+                  <small className="auth-field-hint">Use at least 12 characters for your password.</small>
+                )}
+                {message && <div className={`auth-message ${messageType}`} role={messageType === "error" ? "alert" : "status"}>{message}</div>}
+                <button
+                  className="primary-button auth-submit"
+                  type="submit"
+                  disabled={busy || !email.trim() || !password || (mode === "register" && password.length < 12)}
+                >
+                  {busy ? "Please wait..." : mode === "login" ? "Sign in" : "Create account"}
+                  {!busy && <ArrowRight size={17} />}
+                </button>
+              </form>
+
+              <p className="auth-privacy-note">
+                <ShieldCheck size={15} /> Your access token stays in this browser session.
+              </p>
+            </>
+          )}
+        </section>
+      </main>
+
+      <footer className="auth-footer">
+        <span>INSUREGRAPH AI</span>
+        <span>Transparent, evidence-grounded document intelligence</span>
+      </footer>
+    </div>
+  );
 }

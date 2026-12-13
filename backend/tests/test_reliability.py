@@ -461,6 +461,19 @@ def test_authenticated_routes_enforce_tenant_ownership(api_client, monkeypatch):
     login = client.post("/api/auth/login", json={"email": "owner@example.test", "password": "a-long-test-password-123"})
     assert login.status_code == 200
     assert login.json()["access_token"]
+    invalid_login = client.post(
+        "/api/auth/login",
+        json={"email": "unregistered@example.test", "password": "a-long-test-password-123"},
+    )
+    assert invalid_login.status_code == 401
+    assert client.post(
+        "/api/auth/register",
+        json={"email": "not-an-email", "password": "a-long-test-password-123"},
+    ).status_code == 422
+    assert client.post(
+        "/api/auth/register",
+        json={"email": "short-password@example.test", "password": "too-short"},
+    ).status_code == 422
     assert client.get("/api/documents").status_code == 401
     assert client.get("/api/documents", headers={"Authorization": "Bearer invalid-token"}).status_code == 401
     uploaded = client.post(

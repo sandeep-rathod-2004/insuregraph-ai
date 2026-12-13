@@ -43,11 +43,12 @@ function workspaceGraph() {
 describe("InsureGraph workspace", () => {
   beforeEach(() => {
     sessionStorage.clear();
+    sessionStorage.setItem("insuregraph.access_token", "test-session-token");
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/health")) return response({
         status: "ok",
-        auth_required: false,
+        auth_required: true,
         processing_ready: true,
         dependencies: { database: "available", broker: "not_required", worker: "not_required" }
       });
@@ -120,6 +121,7 @@ describe("InsureGraph workspace", () => {
   afterEach(() => {
     cleanup();
     sessionStorage.clear();
+    window.history.replaceState({}, "", "/");
     vi.unstubAllGlobals();
   });
 
@@ -127,10 +129,14 @@ describe("InsureGraph workspace", () => {
     render(<App />);
     expect(await screen.findByText("12")).toBeTruthy();
     expect(screen.getByText("7")).toBeTruthy();
+    const requestUrls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
+    expect(requestUrls.filter((url) => url.endsWith("/api/health"))).toHaveLength(1);
+    expect(requestUrls.filter((url) => url.endsWith("/api/llm/status"))).toHaveLength(1);
   });
 
   it("shows the selected Gemini provider settings", async () => {
     render(<App />);
+    await screen.findByRole("heading", { name: "Overview" });
     fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
     expect(await screen.findByText("Gemini · configured")).toBeTruthy();
     expect(screen.getByText(/AI_PROVIDER=gemini, GEMINI_API_KEY and GEMINI_MODEL/)).toBeTruthy();
@@ -168,7 +174,7 @@ describe("InsureGraph workspace", () => {
     expect(screen.getByText(/chunk chunk-1/)).toBeTruthy();
   });
 
-  it("saves public health state before handling an expired protected-request token", async () => {
+  it("returns an expired-token session to the public authentication screen", async () => {
     sessionStorage.setItem("insuregraph.access_token", "expired-token");
     const calls: Array<{ url: string; headers: Headers }> = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -177,7 +183,7 @@ describe("InsureGraph workspace", () => {
       if (url.endsWith("/api/health")) {
         return response({ status: "ok", auth_required: true, processing_ready: true });
       }
-      if (url.endsWith("/api/documents")) {
+      if (url.endsWith("/api/llm/status")) {
         return response({ detail: "The bearer token is invalid or expired." }, false, 401);
       }
       return response({ detail: "The bearer token is invalid or expired." }, false, 401);
@@ -185,21 +191,104 @@ describe("InsureGraph workspace", () => {
 
     render(<App />);
 
-    expect(await screen.findByText("Your session expired or is invalid. Sign in again.")).toBeTruthy();
-    expect(screen.getByText("Backend connected")).toBeTruthy();
-    expect(screen.getByText("Sign-in required")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
-    expect(await screen.findByText("Workspace authentication")).toBeTruthy();
+    expect(await screen.findByText("Your session expired or is invalid. Please sign in again.")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Welcome back" })).toBeTruthy();
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Overview" })).toBeNull();
     expect(sessionStorage.getItem("insuregraph.access_token")).toBeNull();
     expect(calls[0].url.endsWith("/api/health")).toBe(true);
     expect(calls[0].headers.has("Authorization")).toBe(false);
-    expect(calls.find((call) => call.url.endsWith("/api/documents"))?.headers.get("Authorization"))
+    expect(calls.find((call) => call.url.endsWith("/api/llm/status"))?.headers.get("Authorization"))
       .toBe("Bearer expired-token");
+    expect(calls.some((call) => call.url.endsWith("/api/documents"))).toBe(false);
   });
 
-  it("shows login and registration controls before a user has a token", async () => {
+  it("rejects an invalid JWT before loading protected dashboard data", async () => {
+    sessionStorage.setItem("insuregraph.access_token", "invalid-token");
+    const calls: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) {
+        return response({ detail: "The bearer token is invalid." }, false, 401);
+      }
+      return response({});
+    }));
+
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Welcome back" })).toBeTruthy();
+    expect(await screen.findByText("Your session expired or is invalid. Please sign in again.")).toBeTruthy();
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBeNull();
+    expect(calls.some((url) => url.endsWith("/api/documents"))).toBe(false);
+  });
+
+  it("keeps a valid session when a dashboard endpoint temporarily fails and allows retry", async () => {
+    let graphRequests = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/graph")) {
+        graphRequests += 1;
+        return graphRequests === 1
+          ? response({ detail: "Temporary server error." }, false, 503)
+          : response(workspaceGraph());
+      }
+      return response({});
+    }));
+
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
+    expect(await screen.findByText("Could not load the knowledge graph. Select Refresh to retry.")).toBeTruthy();
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBe("test-session-token");
+    expect(screen.queryByRole("heading", { name: "Welcome back" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh workspace" }));
+    await waitFor(() => expect(graphRequests).toBe(2));
+    await waitFor(() => expect(
+      screen.queryByText("Could not load the knowledge graph. Select Refresh to retry.")
+    ).toBeNull());
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBe("test-session-token");
+  });
+
+  it("does not apply dashboard initialization responses after logout", async () => {
+    let resolveDocuments: (value: ReturnType<typeof response>) => void = () => {};
+    const pendingDocuments = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveDocuments = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/documents")) return pendingDocuments;
+      if (url.endsWith("/api/graph")) return response(workspaceGraph());
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("heading", { name: "Welcome back" })).toBeTruthy();
+
+    resolveDocuments(response(workspaceDocuments()));
+    await waitFor(() => expect(screen.queryByRole("navigation")).toBeNull());
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBeNull();
+    expect(screen.getByText("You have signed out.")).toBeTruthy();
+  });
+
+  it("shows the public landing and authentication options immediately, including on a direct path", async () => {
+    sessionStorage.clear();
+    window.history.pushState({}, "", "/documents");
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
       if (url.endsWith("/api/health")) return response({
         status: "ok",
         auth_required: true,
@@ -209,15 +298,44 @@ describe("InsureGraph workspace", () => {
     }));
 
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
 
-    expect(await screen.findByText("Workspace authentication")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Register" })).toBeTruthy();
-    expect(screen.getByText("Sign-in required")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: /Welcome to a clearer view of your coverage/i })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Login" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Register" })).toBeTruthy();
+    const emailInput = screen.getByLabelText("Email address") as HTMLInputElement;
+    expect(emailInput.type).toBe("email");
+    expect(emailInput.required).toBe(true);
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Overview" })).toBeNull();
+    await screen.findByRole("heading", { name: "Welcome back" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].endsWith("/api/health")).toBe(true);
   });
 
-  it("registers without a bearer token, stores the token in session storage, and refreshes protected data", async () => {
+  it("fails closed when the backend reports authentication is disabled", async () => {
+    sessionStorage.clear();
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/api/health")) {
+        return response({ status: "ok", auth_required: false, processing_ready: true });
+      }
+      return response(workspaceDocuments());
+    }));
+
+    render(<App />);
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("Workspace access is blocked");
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].endsWith("/api/health")).toBe(true);
+  });
+
+  it("registers without automatically signing in and enforces the 12-character password minimum", async () => {
+    sessionStorage.clear();
     const calls: Array<{ url: string; headers: Headers }> = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -229,36 +347,56 @@ describe("InsureGraph workspace", () => {
         processing_ready: true
       });
       if (url.endsWith("/api/auth/register")) {
-        return response({ access_token: "registered-token", token_type: "bearer" });
+        return response({ access_token: "registration-token", token_type: "bearer" });
       }
-      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
-      if (url.endsWith("/api/graph")) return response(workspaceGraph());
-      if (url.endsWith("/api/evaluation/metrics")) return response({ total: 3 });
-      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
       return response({});
     }));
 
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
-    await screen.findByText("Workspace authentication");
-    fireEvent.change(screen.getByPlaceholderText("Email address"), { target: { value: "new@example.test" } });
-    fireEvent.change(screen.getByPlaceholderText("Password (12+ characters to register)"), {
+    fireEvent.click(screen.getByRole("tab", { name: "Register" }));
+    fireEvent.change(screen.getByLabelText("Email address"), { target: { value: "new@example.test" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "short-pass" } });
+    expect((screen.getByRole("button", { name: "Create account" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Password"), {
       target: { value: "a-long-test-password-123" }
     });
-    fireEvent.click(screen.getByRole("button", { name: "Register" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Create account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
 
-    await waitFor(() => expect(sessionStorage.getItem("insuregraph.access_token")).toBe("registered-token"));
-    await waitFor(() => expect(
-      calls.find((call) => call.url.endsWith("/api/documents") && call.headers.has("Authorization"))
-    ).toBeTruthy());
+    expect(await screen.findByText("Account created. Sign in with your new credentials.")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Login" }).getAttribute("aria-selected")).toBe("true");
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBeNull();
     expect(calls.find((call) => call.url.endsWith("/api/auth/register"))?.headers.has("Authorization")).toBe(false);
-    expect(calls.find((call) => call.url.endsWith("/api/documents") && call.headers.has("Authorization"))
-      ?.headers.get("Authorization")).toBe("Bearer registered-token");
-    expect(await screen.findByText("Authenticated session")).toBeTruthy();
+    expect(calls.some((call) => call.url.endsWith("/api/documents"))).toBe(false);
   });
 
-  it("logs in without a bearer token and preserves health fields after dashboard refresh", async () => {
+  it("shows an invalid login error without granting dashboard access", async () => {
+    sessionStorage.clear();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({
+        status: "ok",
+        auth_required: true,
+        processing_ready: true
+      });
+      if (url.endsWith("/api/auth/login")) {
+        return response({ detail: "Email or password is incorrect." }, false, 401);
+      }
+      return response({ detail: "A valid bearer token is required." }, false, 401);
+    }));
+
+    render(<App />);
+    fireEvent.change(screen.getByLabelText("Email address"), { target: { value: "unknown@example.test" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "incorrect-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("Email or password is incorrect.");
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBeNull();
+  });
+
+  it("logs in with a valid token and only then renders the protected dashboard", async () => {
+    sessionStorage.clear();
     const calls: Array<{ url: string; headers: Headers }> = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -281,10 +419,8 @@ describe("InsureGraph workspace", () => {
     }));
 
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
-    await screen.findByText("Workspace authentication");
-    fireEvent.change(screen.getByPlaceholderText("Email address"), { target: { value: "user@example.test" } });
-    fireEvent.change(screen.getByPlaceholderText("Password (12+ characters to register)"), {
+    fireEvent.change(screen.getByLabelText("Email address"), { target: { value: "user@example.test" } });
+    fireEvent.change(screen.getByLabelText("Password"), {
       target: { value: "correct-test-password" }
     });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
@@ -293,7 +429,60 @@ describe("InsureGraph workspace", () => {
     expect(calls.find((call) => call.url.endsWith("/api/auth/login"))?.headers.has("Authorization")).toBe(false);
     expect(calls.find((call) => call.url.endsWith("/api/documents") && call.headers.has("Authorization"))
       ?.headers.get("Authorization")).toBe("Bearer login-token");
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
     expect(await screen.findByText("Backend connected")).toBeTruthy();
     expect(screen.getByText("Background worker unavailable")).toBeTruthy();
+    expect(screen.getByRole("navigation")).toBeTruthy();
+  });
+
+  it("verifies and preserves an existing session on refresh", async () => {
+    sessionStorage.setItem("insuregraph.access_token", "valid-session-token");
+    const calls: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, headers: new Headers(init?.headers) });
+      if (url.endsWith("/api/health")) return response({
+        status: "ok",
+        auth_required: true,
+        processing_ready: true
+      });
+      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
+      if (url.endsWith("/api/graph")) return response(workspaceGraph());
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh workspace" }));
+    await waitFor(() => expect(
+      calls.filter((call) => call.url.endsWith("/api/documents")).length
+    ).toBeGreaterThan(1));
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBe("valid-session-token");
+  });
+
+  it("clears the session and returns to the landing page on logout", async () => {
+    sessionStorage.setItem("insuregraph.access_token", "valid-session-token");
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({
+        status: "ok",
+        auth_required: true,
+        processing_ready: true
+      });
+      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
+      if (url.endsWith("/api/graph")) return response(workspaceGraph());
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+
+    expect(await screen.findByRole("heading", { name: "Welcome back" })).toBeTruthy();
+    expect(screen.getByText("You have signed out.")).toBeTruthy();
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBeNull();
+    expect(screen.queryByRole("navigation")).toBeNull();
   });
 });
