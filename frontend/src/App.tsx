@@ -32,10 +32,109 @@ type ChatConversationMessage = {
   generation_mode?: string;
   answer_type?: ChatAnswerType;
   answer_label?: string;
-  sources?: Array<{ source_id: string; filename: string; text: string; score?: number }>;
+  sources?: Array<{ source_id: string; filename: string; text: string; score?: number | null }>;
   state?: "loading" | "error";
   retryQuestion?: string;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeChatSources(value: unknown): NonNullable<ChatConversationMessage["sources"]> {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((source): NonNullable<ChatConversationMessage["sources"]> => {
+    if (!isRecord(source) || typeof source.source_id !== "string" || !source.source_id.trim()) return [];
+    return [{
+      source_id: source.source_id,
+      filename: typeof source.filename === "string" ? source.filename : "Filename unavailable",
+      text: typeof source.text === "string" ? source.text : "Source excerpt unavailable.",
+      ...(typeof source.score === "number" || source.score === null ? { score: source.score } : {})
+    }];
+  });
+}
+
+function normalizeChatMessages(value: unknown): ChatConversationMessage[] {
+  if (!Array.isArray(value)) throw new Error("The conversation response was incomplete. Refresh and try again.");
+  return value.map((message) => {
+    if (
+      !isRecord(message)
+      || (message.role !== "user" && message.role !== "assistant")
+      || typeof message.id !== "string"
+      || typeof message.content !== "string"
+    ) {
+      throw new Error("The conversation response was incomplete. Refresh and try again.");
+    }
+    return {
+      id: message.id,
+      role: message.role,
+      content: message.content,
+      ...(typeof message.turn_id === "string" ? { turn_id: message.turn_id } : {}),
+      ...(typeof message.created_at === "string" ? { created_at: message.created_at } : {}),
+      ...(typeof message.generation_mode === "string" ? { generation_mode: message.generation_mode } : {}),
+      ...(message.answer_type === "document_grounded"
+        || message.answer_type === "general_ai"
+        || message.answer_type === "insufficient_context"
+        || message.answer_type === "legacy_unclassified"
+        ? { answer_type: message.answer_type }
+        : {}),
+      ...(typeof message.answer_label === "string" ? { answer_label: message.answer_label } : {}),
+      sources: normalizeChatSources(message.sources)
+    };
+  });
+}
+
+function normalizeChatConversations(value: unknown): ChatConversation[] {
+  if (!Array.isArray(value)) throw new Error("The conversation list response was incomplete. Refresh and try again.");
+  return value.map((conversation) => {
+    if (
+      !isRecord(conversation)
+      || typeof conversation.id !== "string"
+      || typeof conversation.title !== "string"
+      || typeof conversation.created_at !== "string"
+      || typeof conversation.updated_at !== "string"
+      || typeof conversation.message_count !== "number"
+      || !Number.isFinite(conversation.message_count)
+      || conversation.message_count < 0
+    ) {
+      throw new Error("The conversation list response was incomplete. Refresh and try again.");
+    }
+    return {
+      id: conversation.id,
+      title: conversation.title,
+      created_at: conversation.created_at,
+      updated_at: conversation.updated_at,
+      message_count: conversation.message_count
+    };
+  });
+}
+
+function formatRelevanceScore(score: unknown): string {
+  return typeof score === "number" && Number.isFinite(score) ? score.toFixed(2) : "N/A";
+}
+
+export class AssistantErrorBoundary extends React.Component<
+  React.PropsWithChildren,
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="chat-error" role="alert">
+          <span>The AI Assistant could not display this conversation.</span>
+          <button onClick={() => window.location.reload()}>Reload AI Assistant</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 async function api(path: string, options: RequestInit = {}) {
   const headers = new Headers(options.headers);
@@ -296,7 +395,7 @@ export default function App() {
 
   function fetchChatConversations(epoch: number, token: string): Promise<ChatConversation[]> {
     if (conversationListRequest.current?.epoch === epoch) return conversationListRequest.current.promise;
-    const promise = api("/chat/conversations").finally(() => {
+    const promise = api("/chat/conversations").then(normalizeChatConversations).finally(() => {
       if (conversationListRequest.current?.promise === promise) conversationListRequest.current = null;
     });
     conversationListRequest.current = { epoch, promise };
@@ -311,11 +410,13 @@ export default function App() {
     if (conversationMessagesRequest.current?.key === key) {
       return conversationMessagesRequest.current.promise;
     }
-    const promise = api(`/chat/conversations/${encodeURIComponent(conversationId)}/messages`).finally(() => {
+    const promise = api(`/chat/conversations/${encodeURIComponent(conversationId)}/messages`)
+      .then(normalizeChatMessages)
+      .finally(() => {
       if (conversationMessagesRequest.current?.promise === promise) {
         conversationMessagesRequest.current = null;
       }
-    });
+      });
     conversationMessagesRequest.current = { key, promise };
     return promise;
   }
@@ -650,14 +751,21 @@ export default function App() {
           answer_mode: answerMode
         })
       });
+      if (!isRecord(data) || typeof data.id !== "string" || typeof data.answer !== "string") {
+        throw new Error("The assistant returned an incomplete response. Please retry.");
+      }
+      const turnId = data.id;
+      const answerContent = data.answer;
       if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
       const createdAt = new Date().toISOString();
       setConversations((items) => items.map((item) =>
         item.id === conversationId
           ? {
             ...item,
-            title: data.conversation_title || item.title,
-            updated_at: data.conversation_updated_at || createdAt,
+            title: typeof data.conversation_title === "string" ? data.conversation_title : item.title,
+            updated_at: typeof data.conversation_updated_at === "string"
+              ? data.conversation_updated_at
+              : createdAt,
             message_count: item.message_count + 1
           }
           : item
@@ -666,21 +774,26 @@ export default function App() {
         setConversationMessages((messages) => [
           ...messages.filter((message) => message.id !== userMessageId && message.id !== assistantMessageId),
           {
-            id: `${data.id}:user`,
-            turn_id: data.id,
+            id: `${turnId}:user`,
+            turn_id: turnId,
             role: "user",
             content: userQuestion,
             created_at: createdAt
           },
           {
-            id: `${data.id}:assistant`,
-            turn_id: data.id,
+            id: `${turnId}:assistant`,
+            turn_id: turnId,
             role: "assistant",
-            content: data.answer,
-            generation_mode: data.generation_mode,
-            answer_type: data.answer_type,
-            answer_label: data.answer_label,
-            sources: data.sources || [],
+            content: answerContent,
+            ...(typeof data.generation_mode === "string" ? { generation_mode: data.generation_mode } : {}),
+            ...(data.answer_type === "document_grounded"
+              || data.answer_type === "general_ai"
+              || data.answer_type === "insufficient_context"
+              || data.answer_type === "legacy_unclassified"
+              ? { answer_type: data.answer_type }
+              : {}),
+            ...(typeof data.answer_label === "string" ? { answer_label: data.answer_label } : {}),
+            sources: normalizeChatSources(data.sources),
             created_at: createdAt
           }
         ]);
@@ -1006,6 +1119,7 @@ export default function App() {
         )}
 
         {(tab === "AI Assistant" || tab === "Chat History") && (
+          <AssistantErrorBoundary>
           <div className="conversation-shell">
             <aside className="conversation-sidebar">
               <div className="conversation-sidebar-heading">
@@ -1082,7 +1196,8 @@ export default function App() {
                             <summary>Sources ({message.sources?.length})</summary>
                             {message.sources?.map((source, index) =>
                               <article key={`${source.source_id}-${index}`}>
-                                <strong>{source.source_id} · {source.filename}</strong>{source.score !== undefined && <small> · relevance {source.score.toFixed(2)}</small>}
+                                <strong>{source.source_id} · {source.filename}</strong>
+                                <small> · relevance {formatRelevanceScore(source.score)}</small>
                                 <p>{source.text}</p>
                               </article>
                             )}
@@ -1125,6 +1240,7 @@ export default function App() {
               </form>
             </section>
           </div>
+          </AssistantErrorBoundary>
         )}
 
         {tab === "Knowledge Graph" && (

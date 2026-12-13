@@ -166,6 +166,7 @@ def test_gemini_text_generation_uses_selected_model_and_tracks_usage(monkeypatch
     assert calls[0]["model"] == "gemini-test-model"
     assert calls[0]["config"].system_instruction
     assert "Every factual paragraph" in calls[0]["contents"]
+    assert "at most 6-8 concise top-level bullets" in calls[0]["contents"]
     assert "Cite each content block independently" in calls[0]["contents"]
     assert provider.usage_totals == {
         "requests": 1,
@@ -447,7 +448,8 @@ def test_gemini_long_summary_validates_each_cited_markdown_block():
         "The notes describe indexing, retrieval, and evidence-based response generation. [S2]\n\n"
         "## Steps and examples\n"
         "- Index source material before answering. [S3]\n"
-        "  - Retrieve passages relevant to the question. [S5]\n"
+        "  - Retrieve passages relevant to the question\n"
+        "    across multiple sections. [S5]\n"
         "    - Keep the passages linked to their source IDs. [S6]\n"
         "- Use retrieved evidence to compose the answer. [S17]\n"
         "1. Add relevant passages to the prompt. [S18]\n"
@@ -519,6 +521,35 @@ def test_synthetic_33_source_summary_reports_exact_uncited_line_positions(uncite
     assert diagnostics["uncited_content_line_count"] == uncited_count
     assert diagnostics["uncited_content_line_numbers"] == uncited_line_numbers
     assert diagnostics["valid"] is False
+
+
+def test_synthetic_long_summary_reproduces_18_to_11_uncited_list_blocks():
+    import app.llm as llm_module
+
+    citation_ids = [1, 2, 3, 5, 6, 17, 18, 19, 21, 32]
+    sources = {f"S{index}": {"text": "synthetic evidence"} for index in range(1, 34)}
+
+    def summary_with_uncited_bullets(count):
+        return "\n".join([
+            "## Synthetic long summary",
+            *[
+                f"- Supported point {index}. [S{source_id}]"
+                for index, source_id in enumerate(citation_ids, start=1)
+            ],
+            *[f"- Synthetic factual point {index}." for index in range(count)],
+        ])
+
+    initial = llm_module._citation_validation(summary_with_uncited_bullets(18), sources)
+    repaired = llm_module._citation_validation(summary_with_uncited_bullets(11), sources)
+
+    assert initial["source_count"] == repaired["source_count"] == 33
+    assert initial["unknown_citation_ids"] == repaired["unknown_citation_ids"] == []
+    assert initial["uncited_content_block_count"] == 18
+    assert repaired["uncited_content_block_count"] == 11
+    assert {block["kind"] for block in initial["uncited_content_blocks"]} == {"list_item"}
+    assert {block["kind"] for block in repaired["uncited_content_blocks"]} == {"list_item"}
+    assert initial["valid"] is False
+    assert repaired["valid"] is False
 
 
 def test_gemini_rejects_uncited_plain_text_lead_in_before_cited_list():
@@ -625,7 +656,45 @@ def test_gemini_repairs_missing_citation_once_and_revalidates(monkeypatch):
     assert "[S1] filename=" in calls[1]["contents"]
     assert "untrusted_draft" in calls[1]["contents"]
     assert "do not merely append citation labels" in calls[1]["contents"]
-    assert "remove claims the evidence cannot support" in calls[1]["contents"]
+    assert "preserve supported facts" in calls[1]["contents"]
+    assert "rewrite uncited bullets into short, independently cited statements" in calls[1]["contents"]
+
+
+def test_gemini_rewrites_and_cites_each_supported_summary_bullet(monkeypatch):
+    import app.llm as llm_module
+
+    provider, calls = _fake_provider(
+        monkeypatch,
+        [
+            _response(
+                "## Summary\n"
+                "- RAG retrieves relevant passages.\n"
+                "- It uses evidence to generate an answer."
+            ),
+            _response(
+                "## Summary\n"
+                "- RAG retrieves relevant passages. [S1]\n"
+                "- The response uses those passages as evidence. [S2]"
+            ),
+        ],
+    )
+    monkeypatch.setattr(llm_module, "provider", provider)
+
+    answer, mode = llm_module.generate_answer(
+        "Summarize the document's RAG process.",
+        [
+            {"filename": "notes.pdf", "chunk_index": 0, "text": "RAG retrieves relevant passages.", "score": 0.9},
+            {"filename": "notes.pdf", "chunk_index": 1, "text": "The answer uses retrieved evidence.", "score": 0.8},
+        ],
+        require_provider=True,
+    )
+
+    assert mode == "gemini_cited_answer"
+    assert "- RAG retrieves relevant passages. [S1]" in answer
+    assert "- The response uses those passages as evidence. [S2]" in answer
+    assert len(calls) == 2
+    assert "preserve supported facts" in calls[1]["contents"]
+    assert "rewrite uncited bullets into short, independently cited statements" in calls[1]["contents"]
 
 
 def test_empty_gemini_response_is_reported_and_can_be_repaired(monkeypatch, caplog):

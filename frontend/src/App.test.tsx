@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import App from "./App";
+import App, { AssistantErrorBoundary } from "./App";
 
 function response(data: unknown, ok = true, status = ok ? 200 : 500) {
   return { ok, status, json: async () => data };
@@ -514,7 +514,12 @@ describe("InsureGraph workspace", () => {
       }]);
       if (url.endsWith("/api/chat/conversations/saved-conversation/messages")) return response([
         { id: "old-user", role: "user", content: "Where is my claim?" },
-        { id: "old-assistant", role: "assistant", content: "The claim is active." }
+        {
+          id: "old-assistant",
+          role: "assistant",
+          content: "The claim is active.",
+          sources: [{ source_id: "S2", filename: "claim-history.pdf", text: "Historical evidence.", score: null }]
+        }
       ]);
       if (url.endsWith("/api/chat/conversations/new-conversation/messages")) return response([]);
       if (url.endsWith("/api/chat") && init?.method === "POST") return response({
@@ -523,7 +528,15 @@ describe("InsureGraph workspace", () => {
         generation_mode: "gemini_cited_answer",
         answer_type: "document_grounded",
         answer_label: "Grounded in uploaded documents",
-        sources: [{ source_id: "S1", filename: "claim.pdf", text: "The claim is active.", score: 0.9 }],
+        sources: [
+          { source_id: "S1", filename: "claim.pdf", text: "The claim is active.", score: 0.9 },
+          { source_id: "S2", filename: "claim.pdf", text: "Nullable relevance.", score: null },
+          { source_id: "S3", filename: "claim.pdf", text: "Missing relevance." },
+          { source_id: "S4", filename: "claim.pdf", text: "Invalid relevance.", score: "not-a-number" },
+          { source_id: "S5", text: null, score: Number.NaN },
+          null,
+          { filename: "missing-source-id.pdf", text: "Malformed source." }
+        ],
         conversation_id: "new-conversation",
         conversation_title: "What is the claim status?",
         conversation_updated_at: "2025-01-02T00:01:00Z"
@@ -535,6 +548,7 @@ describe("InsureGraph workspace", () => {
     fireEvent.click(await screen.findByRole("button", { name: "AI Assistant" }));
     expect((await screen.findAllByText("Where is my claim?")).length).toBeGreaterThan(0);
     expect((await screen.findAllByText("The claim is active.")).length).toBeGreaterThan(0);
+    expect(screen.getByText(/relevance N\/A/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "New Chat" }));
     expect(await screen.findByRole("heading", { name: "New chat" })).toBeTruthy();
@@ -553,7 +567,69 @@ describe("InsureGraph workspace", () => {
     expect(new Headers(chatCall?.init?.headers).get("Authorization")).toBe("Bearer test-session-token");
     await waitFor(() => expect(screen.getByRole("log").textContent).toContain("Verified answer"));
     expect(screen.getByText("Grounded in uploaded documents")).toBeTruthy();
-    expect(screen.getByText("Sources (1)")).toBeTruthy();
+    expect(screen.getByText("Sources (5)")).toBeTruthy();
+    expect(screen.getByText(/relevance 0\.90/)).toBeTruthy();
+    expect(screen.getAllByText(/relevance N\/A/).length).toBeGreaterThanOrEqual(4);
+    expect(screen.getByText(/Filename unavailable/)).toBeTruthy();
+    expect(screen.getByText("Source excerpt unavailable.")).toBeTruthy();
+  });
+
+  it("keeps the AI Assistant visible when the chat API omits optional source data", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({ semantic_similarity: null });
+      if (url.endsWith("/api/chat/conversations") && init?.method === "POST") {
+        return response({
+          id: "incomplete-conversation",
+          title: "New chat",
+          created_at: "2025-01-02T00:00:00Z",
+          updated_at: "2025-01-02T00:00:00Z",
+          message_count: 0
+        });
+      }
+      if (url.endsWith("/api/chat/conversations")) return response([]);
+      if (url.endsWith("/api/chat/conversations/incomplete-conversation/messages")) return response([]);
+      if (url.endsWith("/api/chat") && init?.method === "POST") {
+        return response({ id: "incomplete-turn", answer: "The answer still renders." });
+      }
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "AI Assistant" }));
+    fireEvent.click(await screen.findByRole("button", { name: "New Chat" }));
+    expect(await screen.findByRole("heading", { name: "New chat" })).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "Message InsureGraph AI" }), {
+      target: { value: "What is covered?" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    expect(await screen.findByText("The answer still renders.")).toBeTruthy();
+    expect(screen.queryByText(/Sources \(/)).toBeNull();
+    expect(screen.getByRole("navigation")).toBeTruthy();
+  });
+
+  it("contains an unexpected assistant render error without blanking the application", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    function BrokenAssistant(): null {
+      throw new Error("Synthetic rendering failure.");
+    }
+
+    try {
+      render(
+        <AssistantErrorBoundary>
+          <BrokenAssistant />
+        </AssistantErrorBoundary>
+      );
+      expect(screen.getByRole("alert").textContent).toContain("could not display this conversation");
+      expect(screen.getByRole("button", { name: "Reload AI Assistant" })).toBeTruthy();
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("shows a queued upload as successful and pending, not failed", async () => {
