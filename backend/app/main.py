@@ -273,9 +273,30 @@ def _document_graph(db: Session, user: User | None) -> nx.Graph:
 
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
+    dependencies = {
+        "database": "unavailable",
+        "broker": "not_required" if not CELERY_ENABLED else "not_checked",
+        "worker": "not_required" if not CELERY_ENABLED else "not_checked",
+    }
     try:
         db.execute(text("SELECT 1"))
-        if CELERY_ENABLED:
+        dependencies["database"] = "available"
+    except Exception as exc:
+        logger.warning("Readiness probe failed (%s).", type(exc).__name__)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unavailable",
+                "auth_required": AUTH_ENABLED,
+                "processing_ready": False,
+                "dependencies": dependencies,
+            },
+        )
+
+    if CELERY_ENABLED:
+        dependencies["broker"] = "unavailable"
+        dependencies["worker"] = "unavailable"
+        try:
             redis_client = Redis.from_url(
                 REDIS_URL,
                 socket_connect_timeout=2,
@@ -285,10 +306,37 @@ def health(db: Session = Depends(get_db)):
                 redis_client.ping()
             finally:
                 redis_client.close()
-    except Exception as exc:
-        logger.warning("Readiness probe failed (%s).", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Service dependencies unavailable.") from exc
-    return {"status": "ok"}
+            dependencies["broker"] = "available"
+        except Exception as exc:
+            logger.warning("Readiness probe failed (%s).", type(exc).__name__)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unavailable",
+                    "auth_required": AUTH_ENABLED,
+                    "processing_ready": False,
+                    "dependencies": dependencies,
+                },
+            )
+
+        try:
+            from .celery_app import celery_app
+
+            if celery_app.control.ping(timeout=1):
+                dependencies["worker"] = "available"
+        except Exception as exc:
+            logger.warning("Celery worker readiness probe failed (%s).", type(exc).__name__)
+
+    processing_ready = (
+        not CELERY_ENABLED
+        or (dependencies["broker"] == "available" and dependencies["worker"] == "available")
+    )
+    return {
+        "status": "ok" if processing_ready else "degraded",
+        "auth_required": AUTH_ENABLED,
+        "processing_ready": processing_ready,
+        "dependencies": dependencies,
+    }
 
 
 @app.get("/api/llm/status")

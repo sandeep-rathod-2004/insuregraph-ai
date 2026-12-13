@@ -2,15 +2,55 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
 
-function response(data: unknown, ok = true) {
-  return { ok, json: async () => data };
+function response(data: unknown, ok = true, status = ok ? 200 : 500) {
+  return { ok, status, json: async () => data };
+}
+
+function workspaceDocuments() {
+  return [
+    { id: "doc-1", chunks: 4 },
+    { id: "doc-2", chunks: 4 },
+    { id: "doc-3", chunks: 4 }
+  ];
+}
+
+function workspaceGraph() {
+  return {
+    nodes: [
+      { id: "CLAIM:CLM-501", label: "CLM-501", type: "CLAIM" },
+      { id: "POLICY:POL-501", label: "POL-501", type: "POLICY" },
+      ...Array.from({ length: 5 }, (_, index) => ({
+        id: `ENTITY:${index}`,
+        label: `ENTITY-${index}`,
+        type: "ENTITY"
+      }))
+    ],
+    edges: [{
+      source: "CLAIM:CLM-501",
+      target: "POLICY:POL-501",
+      asserted_source: "CLAIM:CLM-501",
+      asserted_target: "POLICY:POL-501",
+      relation: "LINKED_TO",
+      provenance: "extracted",
+      document_id: "claim-501",
+      evidence_text: "Claim CLM-501 is linked to Policy POL-501.",
+      start_char: 0,
+      end_char: 42
+    }]
+  };
 }
 
 describe("InsureGraph workspace", () => {
   beforeEach(() => {
+    sessionStorage.clear();
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/api/health")) return response({ status: "ok" });
+      if (url.endsWith("/api/health")) return response({
+        status: "ok",
+        auth_required: false,
+        processing_ready: true,
+        dependencies: { database: "available", broker: "not_required", worker: "not_required" }
+      });
       if (url.endsWith("/api/llm/status")) return response({
         provider: "gemini",
         configured: true,
@@ -21,35 +61,9 @@ describe("InsureGraph workspace", () => {
       if (url.endsWith("/api/documents/upload") && init?.method === "POST") {
         return response({ results: [{ filename: "blocked.zip", status: "FAILED", error_message: "Unsupported format." }] });
       }
-      if (url.endsWith("/api/documents")) return response([
-        { id: "doc-1", chunks: 4 },
-        { id: "doc-2", chunks: 4 },
-        { id: "doc-3", chunks: 4 }
-      ]);
+      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
       if (url.endsWith("/api/evaluation/metrics")) return response({});
-      if (url.endsWith("/api/graph")) return response({
-        nodes: [
-          { id: "CLAIM:CLM-501", label: "CLM-501", type: "CLAIM" },
-          { id: "POLICY:POL-501", label: "POL-501", type: "POLICY" },
-          ...Array.from({ length: 5 }, (_, index) => ({
-            id: `ENTITY:${index}`,
-            label: `ENTITY-${index}`,
-            type: "ENTITY"
-          }))
-        ],
-        edges: [{
-          source: "CLAIM:CLM-501",
-          target: "POLICY:POL-501",
-          asserted_source: "CLAIM:CLM-501",
-          asserted_target: "POLICY:POL-501",
-          relation: "LINKED_TO",
-          provenance: "extracted",
-          document_id: "claim-501",
-          evidence_text: "Claim CLM-501 is linked to Policy POL-501.",
-          start_char: 0,
-          end_char: 42
-        }]
-      });
+      if (url.endsWith("/api/graph")) return response(workspaceGraph());
       if (url.endsWith("/api/evaluation/run") && init?.method === "POST") return response({
         metrics: {
           examples: 1,
@@ -105,6 +119,7 @@ describe("InsureGraph workspace", () => {
 
   afterEach(() => {
     cleanup();
+    sessionStorage.clear();
     vi.unstubAllGlobals();
   });
 
@@ -151,5 +166,134 @@ describe("InsureGraph workspace", () => {
     expect(screen.getAllByText("Claim CLM-501 is linked to Policy POL-501.").length).toBeGreaterThan(1);
     expect(screen.getByText("Extracted facts and source evidence")).toBeTruthy();
     expect(screen.getByText(/chunk chunk-1/)).toBeTruthy();
+  });
+
+  it("saves public health state before handling an expired protected-request token", async () => {
+    sessionStorage.setItem("insuregraph.access_token", "expired-token");
+    const calls: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, headers: new Headers(init?.headers) });
+      if (url.endsWith("/api/health")) {
+        return response({ status: "ok", auth_required: true, processing_ready: true });
+      }
+      if (url.endsWith("/api/documents")) {
+        return response({ detail: "The bearer token is invalid or expired." }, false, 401);
+      }
+      return response({ detail: "The bearer token is invalid or expired." }, false, 401);
+    }));
+
+    render(<App />);
+
+    expect(await screen.findByText("Your session expired or is invalid. Sign in again.")).toBeTruthy();
+    expect(screen.getByText("Backend connected")).toBeTruthy();
+    expect(screen.getByText("Sign-in required")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+    expect(await screen.findByText("Workspace authentication")).toBeTruthy();
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBeNull();
+    expect(calls[0].url.endsWith("/api/health")).toBe(true);
+    expect(calls[0].headers.has("Authorization")).toBe(false);
+    expect(calls.find((call) => call.url.endsWith("/api/documents"))?.headers.get("Authorization"))
+      .toBe("Bearer expired-token");
+  });
+
+  it("shows login and registration controls before a user has a token", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({
+        status: "ok",
+        auth_required: true,
+        processing_ready: true
+      });
+      return response({ detail: "Unexpected protected request." }, false);
+    }));
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+
+    expect(await screen.findByText("Workspace authentication")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Register" })).toBeTruthy();
+    expect(screen.getByText("Sign-in required")).toBeTruthy();
+  });
+
+  it("registers without a bearer token, stores the token in session storage, and refreshes protected data", async () => {
+    const calls: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({ url, headers });
+      if (url.endsWith("/api/health")) return response({
+        status: "ok",
+        auth_required: true,
+        processing_ready: true
+      });
+      if (url.endsWith("/api/auth/register")) {
+        return response({ access_token: "registered-token", token_type: "bearer" });
+      }
+      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
+      if (url.endsWith("/api/graph")) return response(workspaceGraph());
+      if (url.endsWith("/api/evaluation/metrics")) return response({ total: 3 });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+    await screen.findByText("Workspace authentication");
+    fireEvent.change(screen.getByPlaceholderText("Email address"), { target: { value: "new@example.test" } });
+    fireEvent.change(screen.getByPlaceholderText("Password (12+ characters to register)"), {
+      target: { value: "a-long-test-password-123" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Register" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create account" }));
+
+    await waitFor(() => expect(sessionStorage.getItem("insuregraph.access_token")).toBe("registered-token"));
+    await waitFor(() => expect(
+      calls.find((call) => call.url.endsWith("/api/documents") && call.headers.has("Authorization"))
+    ).toBeTruthy());
+    expect(calls.find((call) => call.url.endsWith("/api/auth/register"))?.headers.has("Authorization")).toBe(false);
+    expect(calls.find((call) => call.url.endsWith("/api/documents") && call.headers.has("Authorization"))
+      ?.headers.get("Authorization")).toBe("Bearer registered-token");
+    expect(await screen.findByText("Authenticated session")).toBeTruthy();
+  });
+
+  it("logs in without a bearer token and preserves health fields after dashboard refresh", async () => {
+    const calls: Array<{ url: string; headers: Headers }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({ url, headers });
+      if (url.endsWith("/api/health")) return response({
+        status: "degraded",
+        auth_required: true,
+        processing_ready: false,
+        dependencies: { database: "available", broker: "available", worker: "unavailable" }
+      });
+      if (url.endsWith("/api/auth/login")) {
+        return response({ access_token: "login-token", token_type: "bearer" });
+      }
+      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
+      if (url.endsWith("/api/graph")) return response(workspaceGraph());
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+    await screen.findByText("Workspace authentication");
+    fireEvent.change(screen.getByPlaceholderText("Email address"), { target: { value: "user@example.test" } });
+    fireEvent.change(screen.getByPlaceholderText("Password (12+ characters to register)"), {
+      target: { value: "correct-test-password" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+
+    await waitFor(() => expect(sessionStorage.getItem("insuregraph.access_token")).toBe("login-token"));
+    expect(calls.find((call) => call.url.endsWith("/api/auth/login"))?.headers.has("Authorization")).toBe(false);
+    expect(calls.find((call) => call.url.endsWith("/api/documents") && call.headers.has("Authorization"))
+      ?.headers.get("Authorization")).toBe("Bearer login-token");
+    expect(await screen.findByText("Backend connected")).toBeTruthy();
+    expect(screen.getByText("Background worker unavailable")).toBeTruthy();
   });
 });

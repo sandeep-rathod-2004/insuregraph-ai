@@ -7,20 +7,38 @@ import {
 } from "lucide-react";
 
 const API = (import.meta.env.VITE_API_URL || "http://localhost:8000") + "/api";
+const AUTH_EXPIRED_EVENT = "insuregraph:auth-expired";
 
 async function api(path: string, options: RequestInit = {}) {
   const headers = new Headers(options.headers);
-  const accessToken = sessionStorage.getItem("insuregraph.access_token");
+  const isPublicEndpoint = ["/health", "/auth/register", "/auth/login"].includes(path);
+  const accessToken = isPublicEndpoint ? null : sessionStorage.getItem("insuregraph.access_token");
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
   const response = await fetch(API + path, { ...options, headers });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail?.error_message || data.detail || "The request failed.");
+  if (!response.ok) {
+    if (response.status === 401 && accessToken) {
+      sessionStorage.removeItem("insuregraph.access_token");
+      window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+      throw new Error("Your session expired or is invalid. Sign in again.");
+    }
+    const detail = data.detail;
+    const message = data.status === "unavailable"
+      ? "Backend dependencies unavailable. Check the API, database, and queue health."
+      : typeof detail === "string"
+      ? detail
+      : detail?.error_message || detail?.message || "The request failed.";
+    throw new Error(message);
+  }
   return data;
 }
 
 export default function App() {
   const [tab, setTab] = useState("Overview");
-  const [health, setHealth] = useState<any>({});
+  const [health, setHealth] = useState<any>({ status: "checking" });
+  const [authenticated, setAuthenticated] = useState(
+    () => Boolean(sessionStorage.getItem("insuregraph.access_token"))
+  );
   const [documents, setDocuments] = useState<any[]>([]);
   const [graph, setGraph] = useState<{nodes:any[];edges:any[]}>({ nodes: [], edges: [] });
   const [notice, setNotice] = useState("");
@@ -46,24 +64,60 @@ export default function App() {
     : "Set AI_PROVIDER=gemini, GEMINI_API_KEY and GEMINI_MODEL in backend/.env.";
   const [datasetText, setDatasetText] = useState('{\n  "dataset_id": "insurance-demo",\n  "version": "1.0.0",\n  "schema_version": 1,\n  "chunks": [],\n  "examples": [\n    {\n      "question": "Which claim appears in the source?",\n      "expected_answer": "",\n      "expected_keywords": ["CLM-12345"],\n      "expected_entities": ["CLM-12345"],\n      "expected_extracted_entities": [{"name": "CLM-12345", "type": "CLAIM"}],\n      "expected_relationships": [],\n      "relevant_document_ids": [],\n      "relevant_chunk_ids": [],\n      "extraction_text": "Claim CLM-12345 is active.",\n      "evaluate_extraction": true,\n      "top_k": 5,\n      "min_score": 0.0\n    }\n  ]\n}');
 
+  function clearWorkspaceData() {
+    setDocuments([]);
+    setGraph({ nodes: [], edges: [] });
+    setEvaluationMetrics(null);
+    setHistory([]);
+    setAnswer(null);
+    setGraphResult(null);
+    setEvalData(null);
+    setWorkflowData(null);
+    setGoldenExamples([]);
+    setProviderStatus(null);
+  }
+
+  useEffect(() => {
+    const handleExpiredSession = () => {
+      setAuthenticated(false);
+      clearWorkspaceData();
+      setNotice("Your session expired or is invalid. Sign in again.");
+    };
+    window.addEventListener(AUTH_EXPIRED_EVENT, handleExpiredSession);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, handleExpiredSession);
+  }, []);
+
   async function refresh() {
     try {
       const nextHealth = await api("/health");
+      setHealth(nextHealth);
+      const accessToken = sessionStorage.getItem("insuregraph.access_token");
+      setAuthenticated(Boolean(accessToken));
+      if (nextHealth.auth_required === true && !accessToken) {
+        clearWorkspaceData();
+        setNotice("Sign in from Settings to access this workspace.");
+        return;
+      }
       const [nextDocuments, nextGraph, nextMetrics] = await Promise.all([
         api("/documents"), api("/graph"), api("/evaluation/metrics")
       ]);
       setDocuments(nextDocuments);
       setGraph(nextGraph);
       setEvaluationMetrics(nextMetrics);
-      setHealth({
-        status: nextHealth.status,
+      setHealth((currentHealth) => ({
+        ...currentHealth,
+        ...nextHealth,
         documents: nextDocuments.length,
         chunks: nextDocuments.reduce((total, document) => total + (Number(document.chunks) || 0), 0),
         graph_nodes: nextGraph.nodes.length
-      });
-      setNotice("");
+      }));
+      setNotice(nextHealth.processing_ready === false
+        ? "The API is available, but its background worker is offline. Queued processing will wait for a worker."
+        : "");
     } catch (error) {
-      setNotice(error instanceof Error && /bearer|token|authentication/i.test(error.message)
+      setNotice(error instanceof Error && /session expired/i.test(error.message)
+        ? error.message
+        : error instanceof Error && /bearer|token|authentication/i.test(error.message)
         ? "Sign in from Settings to access this workspace."
         : error instanceof Error && /dependencies unavailable/i.test(error.message)
           ? "Backend dependencies are not ready. Check the API, database, and queue health."
@@ -74,6 +128,9 @@ export default function App() {
   useEffect(() => { refresh(); }, []);
 
   useEffect(() => {
+    const canAccessProtectedData = health.status !== "checking"
+      && (health.auth_required === false || authenticated);
+    if (!canAccessProtectedData) return;
     if (tab === "Chat History") {
       api("/chat/history").then(setHistory).catch((error) => setNotice(error.message));
     }
@@ -83,7 +140,7 @@ export default function App() {
     if (tab === "Settings") {
       api("/llm/status").then(setProviderStatus).catch((error) => setNotice(error.message));
     }
-  }, [tab]);
+  }, [tab, health.status, health.auth_required, authenticated]);
 
   async function upload() {
     if (!files.length) return;
@@ -223,6 +280,7 @@ export default function App() {
         body: JSON.stringify({ email: authEmail, password: authPassword })
       });
       sessionStorage.setItem("insuregraph.access_token", result.access_token);
+      setAuthenticated(true);
       setAuthPassword("");
       setNotice("Signed in for this browser session.");
       await refresh();
@@ -233,6 +291,8 @@ export default function App() {
 
   async function signOut() {
     sessionStorage.removeItem("insuregraph.access_token");
+    setAuthenticated(false);
+    clearWorkspaceData();
     setNotice("Signed out.");
     await refresh();
   }
@@ -283,8 +343,12 @@ export default function App() {
           )}
         </nav>
         <div className="connection">
-          <span className={health.status === "ok" ? "status-dot online" : "status-dot"} />
-          <div><strong>{health.status === "ok" ? "Backend connected" : "Backend unavailable"}</strong><small>Local workspace</small></div>
+          <span className={health.status === "ok" || health.status === "degraded" ? "status-dot online" : "status-dot"} />
+          <div>
+            <strong>{health.status === "ok" || health.status === "degraded" ? "Backend connected" : "Backend unavailable"}</strong>
+            <small>{health.auth_required ? authenticated ? "Authenticated session" : "Sign-in required" : "Workspace"}</small>
+            {health.processing_ready === false && <small>Background worker unavailable</small>}
+          </div>
         </div>
       </aside>
 
@@ -526,7 +590,7 @@ export default function App() {
               <div className="dataset-actions">
                 <button className="primary-button" disabled={!authEmail || !authPassword} onClick={authenticate}>{authMode === "login" ? "Sign in" : "Create account"}</button>
                 <button className="secondary-button" onClick={() => setAuthMode(authMode === "login" ? "register" : "login")}>{authMode === "login" ? "Register" : "Use existing account"}</button>
-                {sessionStorage.getItem("insuregraph.access_token") && <button className="secondary-button" onClick={signOut}>Sign out</button>}
+                {authenticated && <button className="secondary-button" onClick={signOut}>Sign out</button>}
               </div>
             </article>}
             <div className="settings-grid">

@@ -462,6 +462,7 @@ def test_authenticated_routes_enforce_tenant_ownership(api_client, monkeypatch):
     assert login.status_code == 200
     assert login.json()["access_token"]
     assert client.get("/api/documents").status_code == 401
+    assert client.get("/api/documents", headers={"Authorization": "Bearer invalid-token"}).status_code == 401
     uploaded = client.post(
         "/api/documents/upload",
         headers={"Authorization": f"Bearer {token}"},
@@ -523,7 +524,87 @@ def test_health_response_contains_no_workspace_or_provider_details(api_client):
     response = client.get("/api/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {
+        "status": "ok",
+        "auth_required": False,
+        "processing_ready": True,
+        "dependencies": {
+            "database": "available",
+            "broker": "not_required",
+            "worker": "not_required",
+        },
+    }
+
+
+def test_health_is_public_and_reports_auth_and_missing_worker(api_client, monkeypatch):
+    client, _session_factory, _engine, main, auth, _providers = api_client
+    from app import celery_app as celery_module
+
+    class ReadyRedis:
+        @staticmethod
+        def from_url(*_args, **_kwargs):
+            return ReadyRedis()
+
+        def ping(self):
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "CELERY_ENABLED", True)
+    monkeypatch.setattr(main, "Redis", ReadyRedis)
+    monkeypatch.setattr(celery_module.celery_app.control, "ping", lambda timeout: [])
+
+    response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "degraded",
+        "auth_required": True,
+        "processing_ready": False,
+        "dependencies": {
+            "database": "available",
+            "broker": "available",
+            "worker": "unavailable",
+        },
+    }
+    assert client.get("/api/documents").status_code == 401
+
+
+def test_health_reports_broker_failure_without_exposing_connection_details(api_client, monkeypatch):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+
+    class UnavailableRedis:
+        @staticmethod
+        def from_url(*_args, **_kwargs):
+            return UnavailableRedis()
+
+        def ping(self):
+            raise ConnectionError("private broker connection detail")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "CELERY_ENABLED", True)
+    monkeypatch.setattr(main, "Redis", UnavailableRedis)
+
+    response = client.get("/api/health")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "unavailable",
+        "auth_required": True,
+        "processing_ready": False,
+        "dependencies": {
+            "database": "available",
+            "broker": "unavailable",
+            "worker": "unavailable",
+        },
+    }
+    assert "private broker connection detail" not in response.text
 
 
 def test_database_outage_is_reported_without_internal_details(api_client):
@@ -542,7 +623,16 @@ def test_database_outage_is_reported_without_internal_details(api_client):
     finally:
         main.app.dependency_overrides.pop(main.get_db, None)
     assert response.status_code == 503
-    assert response.json() == {"detail": "Service dependencies unavailable."}
+    assert response.json() == {
+        "status": "unavailable",
+        "auth_required": False,
+        "processing_ready": False,
+        "dependencies": {
+            "database": "unavailable",
+            "broker": "not_required",
+            "worker": "not_required",
+        },
+    }
 
 
 def test_provider_status_and_validation_require_authentication(api_client, monkeypatch):

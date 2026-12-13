@@ -312,12 +312,15 @@ docker compose --env-file .env.production -f docker-compose.production.yml logs 
 
 The API image includes `alembic.ini` and the migration scripts. Compose health
 checks cover PostgreSQL, Redis, API readiness, Celery worker responsiveness,
-and Caddy's local admin endpoint. `/api/health` returns only `{"status":"ok"}`
-when database (and, with Celery enabled, Redis) are reachable; otherwise it
-returns a generic 503 without counts or provider configuration. Provider status
-and credential validation require an authenticated user. Credential validation
-is additionally limited to three requests per minute per client IP on this
-single API process.
+and Caddy's local admin endpoint. `/api/health` reports whether authentication
+is required and separately reports database, broker, and worker availability.
+It returns HTTP 200 with `status: "degraded"` when the API and broker are
+available but no Celery worker responds; queued document processing then waits
+for a worker. Database or broker failures return a generic 503 with safe
+dependency status fields. The endpoint does not expose document counts or
+provider configuration. Provider status and credential validation require an
+authenticated user. Credential validation is additionally limited to three
+requests per minute per client IP on this single API process.
 
 The application's request limiter is process-local, not shared across replicas
 or restarts. The upload and generic API limits are controlled by
