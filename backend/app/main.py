@@ -422,7 +422,7 @@ def health(db: Session = Depends(get_db)):
 
 @app.get("/api/llm/status")
 def llm_status(_user: User | None = Depends(current_user)):
-    return provider.status()
+    return {**provider.status(), "auth_required": AUTH_ENABLED}
 
 
 @app.post("/api/llm/validate")

@@ -2,11 +2,11 @@
 
 Base URL: `http://localhost:8000`. Interactive OpenAPI docs: `/docs`.
 
-When `AUTH_ENABLED=true`, routes are bearer-token protected except health, provider status/validation, and auth registration/login. Each protected query is scoped to the authenticated user.
+When `AUTH_ENABLED=true`, routes using the authenticated-user dependency—including provider status and validation—require a bearer token. Health and auth registration/login are public. Each protected query is scoped to the authenticated user.
 
 ## Health and provider
 - `GET /api/health` — database, document/chunk/graph counts, and auth configuration status.
-- `GET /api/llm/status` — selected provider, model, configuration state, and token-use totals; never includes key contents.
+- `GET /api/llm/status` — selected provider, model, configuration state, token-use totals, and `auth_required`; never includes key contents.
 - `POST /api/llm/validate` — explicit network check for configured model access.
 
 Set `AI_PROVIDER=gemini` (default) or `AI_PROVIDER=openai` in the backend

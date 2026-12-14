@@ -10,6 +10,8 @@ import {
 
 const API = (import.meta.env.VITE_API_URL || "http://localhost:8000") + "/api";
 const AUTH_EXPIRED_EVENT = "insuregraph:auth-expired";
+const HEALTH_CHECK_TIMEOUT_MS = 8_000;
+const AUTH_VERIFICATION_TIMEOUT_MS = 10_000;
 const ACCESS_TOKEN_KEY = "insuregraph.access_token";
 const SELECTED_CONVERSATION_KEY = "insuregraph.selected_conversation";
 type AuthMode = "login" | "register";
@@ -223,6 +225,25 @@ async function api(path: string, options: RequestInit = {}) {
   return data;
 }
 
+function withRequestTimeout<T>(
+  request: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof window.setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = window.setTimeout(() => {
+      controller.abort();
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+  });
+  return Promise.race([
+    Promise.resolve().then(() => request(controller.signal)),
+    timeout
+  ]).finally(() => window.clearTimeout(timeoutId));
+}
+
 async function apiBlob(path: string): Promise<Blob> {
   const response = await apiFetch(path);
   if (!response.ok) {
@@ -237,12 +258,15 @@ export default function App() {
     () => PATH_SECTIONS[window.location.pathname] || "Overview"
   );
   const [health, setHealth] = useState<any>({ status: "checking" });
+  const [healthError, setHealthError] = useState("");
+  const healthRef = useRef<any>({ status: "checking" });
   const [authState, setAuthState] = useState<AuthState>(
     () => sessionStorage.getItem(ACCESS_TOKEN_KEY) ? "checking" : "unauthenticated"
   );
   const sessionEpoch = useRef(0);
   const verifiedSessionEpoch = useRef<number | null>(null);
   const initializationRequest = useRef<{ epoch: number; promise: Promise<boolean> } | null>(null);
+  const healthCheckSequence = useRef(0);
   const dashboardRequest = useRef<{ epoch: number; promise: Promise<void> } | null>(null);
   const initializationStarted = useRef(false);
   const selectedConversationIdRef = useRef<string | null>(
@@ -522,40 +546,100 @@ export default function App() {
     return trackedRequest;
   }
 
-  async function performInitialization(epoch: number): Promise<boolean> {
+  async function checkBackendHealth(): Promise<void> {
+    const sequence = ++healthCheckSequence.current;
+    healthRef.current = { ...healthRef.current, status: "checking" };
+    setHealth(healthRef.current);
+    setHealthError("");
     try {
-      const nextHealth = await api("/health");
-      if (sessionEpoch.current !== epoch) return false;
+      const result = await withRequestTimeout(async (signal) => {
+        const response = await apiFetch("/health", { signal });
+        const data = await response.json().catch(() => ({}));
+        return { ok: response.ok, data };
+      }, HEALTH_CHECK_TIMEOUT_MS, "The backend health check timed out. Check your connection and retry.");
+      if (sequence !== healthCheckSequence.current) return;
+
+      const nextHealth = {
+        ...result.data,
+        status: result.ok ? result.data.status : "unavailable"
+      };
+      healthRef.current = nextHealth;
       setHealth(nextHealth);
-      if (nextHealth.auth_required !== true) {
-        invalidateSession(nextHealth.auth_required === false
-          ? "Authentication is disabled by the server. Workspace access is blocked until it is enabled."
-          : "The server did not confirm that authentication is enabled. Workspace access is blocked.");
-        return false;
+      if (
+        nextHealth.processing_ready === false
+        && verifiedSessionEpoch.current === sessionEpoch.current
+      ) {
+        showNotice(
+          "The API is available, but its background worker is offline. Queued processing will wait for a worker.",
+          "info",
+        );
       }
-      const accessToken = sessionStorage.getItem(ACCESS_TOKEN_KEY);
-      if (!accessToken) {
-        clearWorkspaceData();
+      if (nextHealth.auth_required === false) {
+        const message = "Authentication is disabled by the server. Workspace access is blocked until it is enabled.";
+        if (sessionStorage.getItem(ACCESS_TOKEN_KEY)) invalidateSession(message);
+        else {
+          setAuthMessage(message);
+          setAuthMessageType("error");
+        }
+      } else if (result.ok) {
+        setHealthError("");
+      } else {
+        setHealthError(apiErrorMessage(result.data));
+      }
+    } catch (error) {
+      if (sequence !== healthCheckSequence.current) return;
+      healthRef.current = { status: "unavailable", auth_required: null };
+      setHealth(healthRef.current);
+      setHealthError(error instanceof Error
+        ? error.message
+        : "The backend health check failed. Check your connection and retry.");
+    }
+  }
+
+  async function performInitialization(epoch: number): Promise<boolean> {
+    const accessToken = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!accessToken) {
+      if (sessionEpoch.current === epoch) {
         setAuthState("unauthenticated");
-        return false;
       }
+      return false;
+    }
+
+    setAuthState("checking");
+    setAuthMessage("");
+    try {
       if (!isSessionCurrent(epoch, accessToken)) return false;
 
-      const nextProviderStatus = await api("/llm/status");
+      const nextProviderStatus = await withRequestTimeout(
+        (signal) => api("/llm/status", { signal }),
+        AUTH_VERIFICATION_TIMEOUT_MS,
+        "Session verification timed out. Check your connection and retry.",
+      );
       if (!isSessionCurrent(epoch, accessToken)) return false;
+      if (nextProviderStatus.auth_required !== true) {
+        if (nextProviderStatus.auth_required === false) {
+          invalidateSession("Authentication is disabled by the server. Workspace access is blocked until it is enabled.");
+        } else {
+          setAuthState("unauthenticated");
+          setAuthMessage("The server did not confirm that authentication is enabled. Workspace access is blocked.");
+          setAuthMessageType("error");
+        }
+        return false;
+      }
       setProviderStatus(nextProviderStatus);
       verifiedSessionEpoch.current = epoch;
       setAuthState("authenticated");
       setAuthMessage("");
-      await loadDashboardData(epoch, accessToken, nextHealth);
+      await loadDashboardData(epoch, accessToken, healthRef.current);
       return true;
     } catch (error) {
       if (sessionEpoch.current !== epoch) return false;
-      const message = error instanceof Error && /dependencies unavailable/i.test(error.message)
-        ? "Backend dependencies are not ready. Check the API, database, and queue health."
+      const message = error instanceof Error
+        ? error.message
         : "The session could not be verified. Check the connection and retry.";
       setAuthMessage(message);
       setAuthMessageType("error");
+      setAuthState("unauthenticated");
       return false;
     }
   }
@@ -698,6 +782,10 @@ export default function App() {
   }
 
   useEffect(() => {
+    void checkBackendHealth();
+  }, []);
+
+  useEffect(() => {
     if (initializationStarted.current) return;
     initializationStarted.current = true;
     void initializeSession();
@@ -730,10 +818,7 @@ export default function App() {
   }, [authenticated, selectedConversationId, conversationListLoading]);
 
   useEffect(() => {
-    const canAccessProtectedData = health.status !== "checking"
-      && health.auth_required !== false
-      && authenticated;
-    if (!canAccessProtectedData) return;
+    if (!authenticated) return;
     const epoch = sessionEpoch.current;
     const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
     if (!token || verifiedSessionEpoch.current !== epoch) return;
@@ -751,7 +836,7 @@ export default function App() {
     if (tab === "Settings") {
       api("/llm/status").then(applyIfCurrent(setProviderStatus)).catch(reportIfCurrent);
     }
-  }, [tab, health.status, health.auth_required, authenticated]);
+  }, [tab, authenticated]);
 
   async function upload() {
     if (!files.length) return;
@@ -1208,9 +1293,15 @@ export default function App() {
         onSubmit={authenticate}
         message={authMessage}
         messageType={authMessageType}
+        connectionMessage={healthError}
+        canRetryVerification={Boolean(sessionStorage.getItem(ACCESS_TOKEN_KEY))}
         busy={authBusy}
         checking={authState === "checking"}
-        onRetry={() => { void initializeSession(); }}
+        onRetry={() => {
+          void initializeSession();
+          void checkBackendHealth();
+        }}
+        onRetryConnection={() => { void checkBackendHealth(); }}
       />
     );
   }
@@ -1237,6 +1328,7 @@ export default function App() {
             <strong>{health.status === "ok" || health.status === "degraded" ? "Backend connected" : "Backend unavailable"}</strong>
             <small>{health.auth_required ? authenticated ? "Authenticated session" : "Sign-in required" : "Workspace"}</small>
             {health.processing_ready === false && <small>Background worker unavailable</small>}
+            {healthError && <small role="status">{healthError}</small>}
           </div>
         </div>
       </aside>
@@ -1247,7 +1339,7 @@ export default function App() {
           <div><span className="eyebrow">DOCUMENT INTELLIGENCE</span><h1>{tab}</h1></div>
           <div className="topbar-actions">
             <button className="secondary-button" onClick={signOut} aria-label="Sign out"><LogOut size={16} /> Sign out</button>
-            <button className="secondary-button" onClick={() => { void refresh(); }} aria-label="Refresh workspace"><RefreshCw size={16} /> Refresh</button>
+            <button className="secondary-button" onClick={() => { void checkBackendHealth(); void refresh(); }} aria-label="Refresh workspace"><RefreshCw size={16} /> Refresh</button>
           </div>
         </header>
 
@@ -1783,9 +1875,12 @@ type AuthenticationLandingProps = {
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
   message: string;
   messageType: "info" | "success" | "error";
+  connectionMessage: string;
+  canRetryVerification: boolean;
   busy: boolean;
   checking: boolean;
   onRetry: () => void;
+  onRetryConnection: () => void;
 };
 
 function AuthenticationLanding({
@@ -1798,9 +1893,12 @@ function AuthenticationLanding({
   onSubmit,
   message,
   messageType,
+  connectionMessage,
+  canRetryVerification,
   busy,
   checking,
-  onRetry
+  onRetry,
+  onRetryConnection
 }: AuthenticationLandingProps) {
   return (
     <div className="auth-page">
@@ -1837,6 +1935,14 @@ function AuthenticationLanding({
         </section>
 
         <section className="auth-card" aria-labelledby="auth-title">
+          {connectionMessage && (
+            <div className="auth-message error" role="alert">
+              <span>{connectionMessage}</span>
+              <button className="secondary-button" type="button" onClick={onRetryConnection}>
+                Retry connection
+              </button>
+            </div>
+          )}
           {checking ? (
             <div className="auth-checking">
               <div className="auth-checking-mark"><ShieldCheck size={25} /></div>
@@ -1904,6 +2010,11 @@ function AuthenticationLanding({
                   <small className="auth-field-hint">Use at least 12 characters for your password.</small>
                 )}
                 {message && <div className={`auth-message ${messageType}`} role={messageType === "error" ? "alert" : "status"}>{message}</div>}
+                {canRetryVerification && message && (
+                  <button className="secondary-button" type="button" onClick={onRetry}>
+                    Retry session verification
+                  </button>
+                )}
                 <button
                   className="primary-button auth-submit"
                   type="submit"

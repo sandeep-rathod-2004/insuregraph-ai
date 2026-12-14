@@ -1709,7 +1709,8 @@ def test_database_outage_is_reported_without_internal_details(api_client):
 
 
 def test_provider_status_and_validation_require_authentication(api_client, monkeypatch):
-    client, _session_factory, _engine, _main, auth, _providers = api_client
+    client, _session_factory, _engine, main, auth, _providers = api_client
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
     monkeypatch.setattr(auth, "AUTH_ENABLED", True)
     monkeypatch.setattr(auth, "JWT_SECRET", "test-only-jwt-secret-with-sufficient-length")
 
@@ -1718,6 +1719,17 @@ def test_provider_status_and_validation_require_authentication(api_client, monke
 
     assert status.status_code == 401
     assert validation.status_code == 401
+
+    headers = _register_authenticated_user(
+        client,
+        monkeypatch,
+        main,
+        auth,
+        "llm-status@example.test",
+    )
+    authenticated_status = client.get("/api/llm/status", headers=headers)
+    assert authenticated_status.status_code == 200
+    assert authenticated_status.json()["auth_required"] is True
 
 
 def test_upload_rejects_too_many_files(api_client, monkeypatch):
@@ -2133,7 +2145,9 @@ def test_genuinely_stale_workflow_is_recovered(api_client):
 def test_api_rate_limit_returns_retryable_error(api_client, monkeypatch):
     client, _session_factory, _engine, main, _auth, _providers = api_client
     monkeypatch.setattr(main, "RATE_LIMIT_PER_MINUTE", 1)
-    assert client.get("/api/llm/status").status_code == 200
+    status = client.get("/api/llm/status")
+    assert status.status_code == 200
+    assert status.json()["auth_required"] is False
     limited = client.get("/api/llm/status")
     assert limited.status_code == 429
     assert limited.headers["retry-after"] == "60"

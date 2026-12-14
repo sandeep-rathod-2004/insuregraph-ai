@@ -32,6 +32,11 @@ function installDocumentApi(
       auth_required: true,
       processing_ready: true
     });
+    if (url.endsWith("/api/llm/status")) return response({
+      provider: "gemini",
+      status: "configured",
+      auth_required: true
+    });
     if (url.endsWith("/api/documents")) return response(documents);
     if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
     if (url.endsWith("/api/evaluation/metrics")) return response({});
@@ -92,6 +97,7 @@ describe("InsureGraph workspace", () => {
       });
       if (url.endsWith("/api/llm/status")) return response({
         provider: "gemini",
+        auth_required: true,
         configured: true,
         model: "gemini-3.5-flash-lite",
         status: "configured",
@@ -157,6 +163,7 @@ describe("InsureGraph workspace", () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     sessionStorage.clear();
     window.history.replaceState({}, "", "/");
     vi.restoreAllMocks();
@@ -732,12 +739,190 @@ describe("InsureGraph workspace", () => {
     expect(calls.some((url) => url.endsWith("/api/documents"))).toBe(false);
   });
 
+  it("restores a valid session while the independent health request is still pending", async () => {
+    let resolveHealth!: (value: ReturnType<typeof response>) => void;
+    const pendingHealth = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveHealth = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return pendingHealth;
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
+      if (url.endsWith("/api/graph")) return response(workspaceGraph());
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
+    expect(screen.getByText("Backend unavailable")).toBeTruthy();
+
+    await act(async () => {
+      resolveHealth(response({ status: "ok", auth_required: true, processing_ready: true }));
+    });
+    expect(await screen.findByText("Backend connected")).toBeTruthy();
+  });
+
+  it("shows login immediately when there is no token, without waiting for health", async () => {
+    sessionStorage.clear();
+    let resolveHealth!: (value: ReturnType<typeof response>) => void;
+    const pendingHealth = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveHealth = resolve;
+    });
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/api/health")) return pendingHealth;
+      return response({});
+    }));
+
+    render(<App />);
+    expect(screen.getByRole("heading", { name: "Welcome back" })).toBeTruthy();
+    expect(calls.some((url) => url.endsWith("/api/llm/status"))).toBe(false);
+
+    await act(async () => {
+      resolveHealth(response({ status: "ok", auth_required: true }));
+    });
+  });
+
+  it("shows a connection warning after the health request times out", async () => {
+    sessionStorage.clear();
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      if (String(input).endsWith("/api/health")) return new Promise(() => {});
+      return Promise.resolve(response({}));
+    }));
+
+    render(<App />);
+    expect(screen.getByRole("heading", { name: "Welcome back" })).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
+    });
+
+    expect(screen.getByRole("alert").textContent).toContain("health check timed out");
+    expect(screen.getByRole("button", { name: "Retry connection" })).toBeTruthy();
+  });
+
+  it("returns to the login form when session verification times out", async () => {
+    vi.useFakeTimers();
+    let verificationCalls = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        return Promise.resolve(response({ status: "ok", auth_required: true }));
+      }
+      if (url.endsWith("/api/llm/status")) {
+        verificationCalls += 1;
+        if (verificationCalls === 1) return new Promise(() => {});
+        return Promise.resolve(response({
+          provider: "gemini",
+          status: "configured",
+          auth_required: true
+        }));
+      }
+      if (url.endsWith("/api/documents")) return Promise.resolve(response(workspaceDocuments()));
+      if (url.endsWith("/api/graph")) return Promise.resolve(response(workspaceGraph()));
+      if (url.endsWith("/api/evaluation/metrics")) return Promise.resolve(response({}));
+      return Promise.resolve(response({}));
+    }));
+
+    render(<App />);
+    expect(screen.getByRole("heading", { name: "Verifying your session" })).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+
+    expect(screen.getByRole("heading", { name: "Welcome back" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("Session verification timed out");
+    const retryButton = screen.getByRole("button", { name: "Retry session verification" });
+    await act(async () => {
+      fireEvent.click(retryButton);
+    });
+    expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBe("test-session-token");
+  });
+
+  it("shows a useful warning when the backend health endpoint is unavailable", async () => {
+    sessionStorage.clear();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/api/health")) {
+        return response({ status: "unavailable", detail: "Database unavailable." }, false, 503);
+      }
+      return response({});
+    }));
+
+    render(<App />);
+    expect(screen.getByRole("heading", { name: "Welcome back" })).toBeTruthy();
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry connection" })).toBeTruthy();
+  });
+
+  it("restores the requested nested route without showing Overview first", async () => {
+    window.history.replaceState({}, "", "/knowledge-graph");
+    let resolveHealth!: (value: ReturnType<typeof response>) => void;
+    const pendingHealth = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveHealth = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return pendingHealth;
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Knowledge Graph", level: 1 })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Overview", level: 1 })).toBeNull();
+    expect(window.location.pathname).toBe("/knowledge-graph");
+    await act(async () => {
+      resolveHealth(response({ status: "ok", auth_required: true }));
+    });
+  });
+
+  it("reopens a stored session after inactivity when server verification succeeds", async () => {
+    window.history.replaceState({}, "", "/documents");
+    let resolveHealth!: (value: ReturnType<typeof response>) => void;
+    const pendingHealth = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveHealth = resolve;
+    });
+    let verificationAuthorization: string | null = null;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return pendingHealth;
+      if (url.endsWith("/api/llm/status")) {
+        verificationAuthorization = new Headers(init?.headers).get("Authorization");
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
+      if (url.endsWith("/api/graph")) return response(workspaceGraph());
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Documents", level: 1 })).toBeTruthy();
+    expect(verificationAuthorization).toBe("Bearer test-session-token");
+    expect(window.location.pathname).toBe("/documents");
+    await act(async () => {
+      resolveHealth(response({ status: "ok", auth_required: true }));
+    });
+  });
+
   it("keeps a valid session when a dashboard endpoint temporarily fails and allows retry", async () => {
     let graphRequests = 0;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
-      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
       if (url.endsWith("/api/documents")) return response(workspaceDocuments());
       if (url.endsWith("/api/evaluation/metrics")) return response({});
       if (url.endsWith("/api/graph")) {
@@ -772,7 +957,7 @@ describe("InsureGraph workspace", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
-      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
       if (url.endsWith("/api/documents")) return pendingDocuments;
       if (url.endsWith("/api/graph")) return response(workspaceGraph());
       if (url.endsWith("/api/evaluation/metrics")) return response({});
@@ -801,6 +986,11 @@ describe("InsureGraph workspace", () => {
         status: "ok",
         auth_required: true,
         processing_ready: true
+      });
+      if (url.endsWith("/api/llm/status")) return response({
+        provider: "gemini",
+        status: "configured",
+        auth_required: true
       });
       return response({ detail: "Unexpected protected request." }, false);
     }));
@@ -853,6 +1043,11 @@ describe("InsureGraph workspace", () => {
         status: "ok",
         auth_required: true,
         processing_ready: true
+      });
+      if (url.endsWith("/api/llm/status")) return response({
+        provider: "gemini",
+        status: "configured",
+        auth_required: true
       });
       if (url.endsWith("/api/auth/register")) {
         return response({ access_token: "registration-token", token_type: "bearer" });
@@ -922,7 +1117,7 @@ describe("InsureGraph workspace", () => {
       if (url.endsWith("/api/documents")) return response(workspaceDocuments());
       if (url.endsWith("/api/graph")) return response(workspaceGraph());
       if (url.endsWith("/api/evaluation/metrics")) return response({});
-      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
       return response({});
     }));
 
@@ -953,6 +1148,11 @@ describe("InsureGraph workspace", () => {
         status: "ok",
         auth_required: true,
         processing_ready: true
+      });
+      if (url.endsWith("/api/llm/status")) return response({
+        provider: "gemini",
+        status: "configured",
+        auth_required: true
       });
       if (url.endsWith("/api/documents")) return response(workspaceDocuments());
       if (url.endsWith("/api/graph")) return response(workspaceGraph());
@@ -1062,7 +1262,7 @@ describe("InsureGraph workspace", () => {
       if (url.endsWith("/api/auth/login")) {
         return response({ access_token: "redirect-test-token", token_type: "bearer" });
       }
-      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
       if (url.endsWith("/api/documents")) return response(workspaceDocuments());
       if (url.endsWith("/api/graph")) return response(workspaceGraph());
       if (url.endsWith("/api/evaluation/metrics")) return response({});
@@ -1092,6 +1292,11 @@ describe("InsureGraph workspace", () => {
         auth_required: true,
         processing_ready: true
       });
+      if (url.endsWith("/api/llm/status")) return response({
+        provider: "gemini",
+        status: "configured",
+        auth_required: true
+      });
       if (url.endsWith("/api/documents")) return response(workspaceDocuments());
       if (url.endsWith("/api/graph")) return response(workspaceGraph());
       if (url.endsWith("/api/evaluation/metrics")) return response({});
@@ -1114,7 +1319,7 @@ describe("InsureGraph workspace", () => {
       const url = String(input);
       calls.push({ url, init });
       if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
-      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
       if (url.endsWith("/api/documents")) return response([]);
       if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
       if (url.endsWith("/api/evaluation/metrics")) return response({});
@@ -1200,7 +1405,7 @@ describe("InsureGraph workspace", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
-      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
       if (url.endsWith("/api/documents")) return response([]);
       if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
       if (url.endsWith("/api/evaluation/metrics")) return response({ semantic_similarity: null });
@@ -1258,6 +1463,11 @@ describe("InsureGraph workspace", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({
+        provider: "gemini",
+        status: "configured",
+        auth_required: true
+      });
       if (url.endsWith("/api/documents/upload") && init?.method === "POST") {
         return response({ results: [{ id: "doc-queued", filename: "policy.pdf", status: "QUEUED", chunks: 0 }] });
       }
@@ -1290,7 +1500,7 @@ describe("InsureGraph workspace", () => {
       const url = String(input);
       calls.push({ url, init });
       if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
-      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
       if (url.endsWith("/api/documents")) return response([]);
       if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
       if (url.endsWith("/api/evaluation/metrics")) return response({});
