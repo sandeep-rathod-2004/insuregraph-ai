@@ -296,6 +296,22 @@ describe("InsureGraph workspace", () => {
     expect(screen.getByText(/Source document: claim-501/)).toBeTruthy();
   });
 
+  it("shows the initial graph before any traversal has been run", async () => {
+    let queryCount = 0;
+    const originalFetch = vi.mocked(fetch);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) queryCount += 1;
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+
+    expect(await screen.findByRole("button", { name: "Explore ENTITY-0" })).toBeTruthy();
+    expect(screen.getByText("Claim CLM-501 is linked to Policy POL-501.")).toBeTruthy();
+    expect(queryCount).toBe(0);
+  });
+
   it("uses an accessible entity button to populate and query the graph explorer", async () => {
     let queryBody: unknown;
     const originalFetch = vi.mocked(fetch);
@@ -359,6 +375,115 @@ describe("InsureGraph workspace", () => {
     expect(screen.queryByRole("button", { name: "Explore ENTITY-0" })).toBeNull();
     expect(screen.getByText("Returned traversal evidence.")).toBeTruthy();
     expect(queryBody).toEqual({ entity: "Query root", depth: 3, algorithm: "bfs" });
+  });
+
+  it("keeps the previous traversal visible while updating and replaces it on success", async () => {
+    let queryCount = 0;
+    let resolveUpdate: (value: ReturnType<typeof response>) => void = () => {};
+    const pendingUpdate = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveUpdate = resolve;
+    });
+    const originalFetch = vi.mocked(fetch);
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) {
+        queryCount += 1;
+        if (queryCount === 1) {
+          return Promise.resolve(response({
+            nodes: [
+              { id: "document:prior", label: "prior-source.pdf", type: "DOCUMENT" },
+              { id: "ENTITY:prior", label: "Prior entity", type: "ENTITY" }
+            ],
+            edges: [{
+              source: "document:prior",
+              target: "ENTITY:prior",
+              relation: "MENTIONS",
+              evidence_text: "Prior traversal evidence."
+            }]
+          }));
+        }
+        return pendingUpdate;
+      }
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+    expect(await screen.findByRole("button", { name: "Explore ENTITY-0" })).toBeTruthy();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Search an entity" }), {
+      target: { value: "Prior entity" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+    expect(await screen.findByRole("heading", { name: "Document Mentions" })).toBeTruthy();
+    expect(screen.getByText("Prior traversal evidence.")).toBeTruthy();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Search an entity" }), {
+      target: { value: "Next entity" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+
+    expect(screen.getByText("Updating results…")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Explore Prior entity" })).toBeTruthy();
+    expect(screen.getByText("Prior traversal evidence.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Explore ENTITY-0" })).toBeNull();
+
+    await act(async () => {
+      resolveUpdate(response({
+        nodes: [{ id: "ENTITY:next", label: "Next entity", type: "ENTITY" }],
+        edges: []
+      }));
+      await pendingUpdate;
+    });
+
+    expect(await screen.findByRole("button", { name: "Explore Next entity" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Explore Prior entity" })).toBeNull();
+    expect(screen.queryByText("Prior traversal evidence.")).toBeNull();
+    expect(screen.queryByText("prior-source.pdf")).toBeNull();
+  });
+
+  it("preserves the previous traversal and shows an error when an update fails", async () => {
+    let queryCount = 0;
+    const originalFetch = vi.mocked(fetch);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) {
+        queryCount += 1;
+        if (queryCount === 1) {
+          return response({
+            nodes: [
+              { id: "ENTITY:stable", label: "Stable entity", type: "ENTITY" },
+              { id: "POLICY:stable", label: "Stable policy", type: "POLICY" }
+            ],
+            edges: [{
+              source: "ENTITY:stable",
+              target: "POLICY:stable",
+              relation: "LINKED_TO",
+              evidence_text: "Previous result evidence."
+            }]
+          });
+        }
+        return response({ detail: "Graph query service unavailable." }, false, 503);
+      }
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Search an entity" }), {
+      target: { value: "Stable entity" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+    expect(await screen.findByText("Previous result evidence.")).toBeTruthy();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Search an entity" }), {
+      target: { value: "Unavailable entity" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Graph query service unavailable.");
+    expect(screen.getByRole("button", { name: "Explore Stable entity" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Explore Stable policy" })).toBeTruthy();
+    expect(screen.getByText("Previous result evidence.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Explore ENTITY-0" })).toBeNull();
   });
 
   it("shows a MENTIONS-only traversal in Document Mentions, not Identified relationships", async () => {

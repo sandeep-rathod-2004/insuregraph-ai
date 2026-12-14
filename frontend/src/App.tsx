@@ -1008,12 +1008,10 @@ export default function App() {
   async function queryGraph(searchTerm = entity) {
     const requestedEntity = searchTerm.trim();
     if (!requestedEntity) {
-      setGraphResult(null);
       setGraphQueryError("Enter an entity name to explore.");
       return;
     }
     setGraphQueryError("");
-    setGraphResult(null);
     setGraphQueryLoading(true);
     try {
       setGraphResult(await api("/graph/query", {
@@ -1480,7 +1478,8 @@ export default function App() {
                 {graphQueryLoading ? "Exploring…" : "Explore"}
               </button>
             </form>
-            {graphQueryLoading && <p role="status">Searching the knowledge graph…</p>}
+            {graphQueryLoading &&
+              <p role="status">{graphResult ? "Updating results…" : "Searching the knowledge graph…"}</p>}
             {graphQueryError && <p className="notice error" role="alert">{graphQueryError}</p>}
             {graphResult && graphEdges.length === 0 && (
               <section className="graph-evidence" role="status">
