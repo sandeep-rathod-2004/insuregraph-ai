@@ -1,172 +1,454 @@
-# InsureGraph AI
+# 🛡️ InsureGraph AI
+### Evidence-Grounded Insurance Document Intelligence & LLM Evaluation Platform
 
-InsureGraph AI is a local-first document intelligence and LLM evaluation application. The bright React/Vite workspace connects to a FastAPI backend for ingestion, retrieval, knowledge graphs, chat, and evaluation.
+<p align="center">
+  <strong>Transform complex insurance documents into searchable knowledge, connected relationships, and evidence-grounded AI answers.</strong>
+</p>
 
-## Problem statement
+<p align="center">
+  <a href="https://insuregraph-ai-seven.vercel.app/">
+    <img src="https://img.shields.io/badge/🚀_Live_Demo-Visit_Application-6C5CE7?style=for-the-badge" alt="Live Demo"/>
+  </a>
+  <a href="https://github.com/sandeep-rathod-2004/insuregraph-ai">
+    <img src="https://img.shields.io/badge/GitHub-Repository-181717?style=for-the-badge&logo=github" alt="GitHub"/>
+  </a>
+  <a href="https://insuregraph-api.onrender.com/docs">
+    <img src="https://img.shields.io/badge/API-Swagger_Docs-85EA2D?style=for-the-badge&logo=swagger&logoColor=black" alt="API Docs"/>
+  </a>
+</p>
 
-Insurance policy and claims information is spread across long documents. InsureGraph demonstrates a local workflow for turning uploaded files into searchable, source-linked facts and relationships, answering questions against retrieved evidence, and measuring extraction/retrieval behavior against labeled examples. It is an engineering portfolio project, not an insurance decision or production claims system.
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white"/>
+  <img src="https://img.shields.io/badge/FastAPI-Backend-009688?style=flat-square&logo=fastapi&logoColor=white"/>
+  <img src="https://img.shields.io/badge/React-Frontend-61DAFB?style=flat-square&logo=react&logoColor=black"/>
+  <img src="https://img.shields.io/badge/TypeScript-Language-3178C6?style=flat-square&logo=typescript&logoColor=white"/>
+  <img src="https://img.shields.io/badge/Vite-Build_Tool-646CFF?style=flat-square&logo=vite&logoColor=white"/>
+  <img src="https://img.shields.io/badge/Generative_AI-LLM_Integration-8E44AD?style=flat-square"/>
+</p>
 
-## Technology stack
+---
 
-- Python 3.12, FastAPI, Pydantic, SQLAlchemy, Alembic
-- PostgreSQL or SQLite; optional Celery workers with Redis
-- React, TypeScript, Vite, Vitest
-- NetworkX for graph operations; optional Chroma and Sentence Transformers
-- Google GenAI SDK with Gemini as the default provider; optional OpenAI API for structured extraction, cited answers, and advisory judging
+## 📌 Overview
 
-## Current capabilities
+**InsureGraph AI** is a document intelligence and LLM evaluation platform designed to organize complex insurance information and make it easier to search, understand, and analyze.
 
-- Per-file document status, structured parser errors, password-protected PDF support, OCR paths, size limits, and retained source files for retries.
-- Durable SQLAlchemy records for documents, chunks, users, chat, evaluations, golden examples, human ratings, workflow runs, and graph data.
-- Alembic schema migration support for PostgreSQL and SQLite.
-- Optional Celery/Redis processing for larger files, with PostgreSQL-backed job states, leases, stale-job recovery, outbox dispatch, and retryable source files.
-- TF-IDF retrieval with optional Chroma and Sentence Transformers. Retrieval results are scoped by document IDs and authenticated owner.
-- Gemini by default and OpenAI by explicit selection for structured extraction, cited answer generation, and advisory judging. Both providers use bounded retries, Pydantic validation, token-use accounting, and evidence checks.
-- JWT bearer authentication, per-user document access, and an in-process request limiter.
-- NetworkX graph traversal (BFS, DFS, shortest paths), with evidence references and extracted/inferred relationship labels.
-- Versioned golden datasets; separate extraction and retrieval metrics, exact matching, optional embedding similarity, advisory LLM judging, and separately stored human ratings.
+Insurance policies, claims, and supporting documents often contain large amounts of unstructured information. Finding relevant facts, identifying relationships, and validating AI-generated answers can be time-consuming.
 
-## Local setup
+InsureGraph AI addresses this engineering challenge through a unified workspace that combines:
 
-Use Python 3.12 and Node.js 20+. For a simple local setup, use SQLite and keep authentication enabled:
+- 📄 Document ingestion and text extraction
+- 🧠 AI-powered information extraction
+- 🔎 Evidence-based document retrieval
+- 💬 Document-grounded AI conversations
+- 🕸️ Knowledge graph exploration
+- 📊 LLM evaluation and performance metrics
+- 🗂️ Versioned golden datasets
+- 🔐 User authentication and document ownership
+
+The application is an engineering portfolio project and is **not an insurance decision-making or production claims-processing system**.
+
+## 🌟 Key Features
+
+### 📄 1. Intelligent Document Processing
+
+Upload and process insurance-related documents through a centralized workspace.
+
+- PDF and supported document ingestion
+- Text extraction and chunk generation
+- OCR processing paths
+- Password-protected PDF support
+- File-size validation and structured errors
+- Document processing status tracking
+- Retained source files for retry workflows
+
+### 🧠 2. AI-Powered Information Extraction
+
+Extract structured information from unstructured documents.
+
+- Insurance-related entities and information
+- Structured extraction using Pydantic validation
+- Gemini as the default AI provider
+- Optional OpenAI provider
+- Bounded retries and token usage accounting
+- Evidence checks and extraction metadata
+
+### 🔍 3. Evidence-Grounded Retrieval
+
+Retrieve relevant information from uploaded documents.
+
+- TF-IDF-based retrieval
+- Optional Chroma vector database
+- Optional Sentence Transformers
+- Document-scoped retrieval
+- Authenticated user-level data isolation
+- Source-linked retrieval results
+
+### 💬 4. AI Assistant
+
+Ask questions about uploaded documents and inspect the supporting evidence.
+
+- Document-grounded question answering
+- Retrieved source chunks
+- Citation-aware answers
+- General AI answers distinguished from document-grounded answers
+- Insufficient-evidence handling
+- Provider error handling
+
+### 🕸️ 5. Knowledge Graph
+
+Explore connections between extracted insurance entities and documents.
+
+- NetworkX-based graph operations
+- Breadth-First Search (BFS)
+- Depth-First Search (DFS)
+- Shortest-path operations
+- Document-to-entity MENTIONS relationships
+- Extracted and inferred relationship labels
+- Evidence references for graph relationships
+
+### 📊 6. LLM Evaluation
+
+Evaluate extraction and retrieval behavior using labeled examples.
+
+- Versioned golden datasets
+- Extraction evaluation
+- Retrieval evaluation
+- Exact-match metrics
+- Optional embedding similarity
+- Advisory LLM judging
+- Separately stored human evaluation ratings
+- Metric methods and evaluation evidence
+
+### ⚙️ 7. Background Processing
+
+Support asynchronous processing for larger documents.
+
+- Celery task processing
+- Redis-compatible message broker
+- PostgreSQL-backed job states
+- Job leases and heartbeat tracking
+- Stale-job recovery
+- Retryable source files
+- Configurable asynchronous processing threshold
+
+### 🔐 8. Authentication & Security
+
+- JWT bearer authentication
+- User-specific document ownership
+- Protected API endpoints
+- Request rate limiting
+- Server-side AI provider credentials
+- Source-file access through authenticated endpoints
+
+---
+
+## 🏗️ Architecture
+
+The application follows a React frontend and FastAPI backend architecture.
+
+```mermaid
+flowchart TD
+    A["👤 User"] --> B["⚛️ React + TypeScript Frontend"]
+    B --> C["🚀 FastAPI Backend"]
+    C --> D["🔐 JWT Authentication"]
+    C --> E["📄 Document Processing"]
+    E --> F["📝 Text Extraction and Chunking"]
+    F --> G["🔎 Retrieval Engine"]
+    F --> H["🕸️ NetworkX Knowledge Graph"]
+    G --> I["🤖 Gemini / OpenAI"]
+    I --> J["💬 Evidence-Grounded Answers"]
+    C --> K["🐘 PostgreSQL / SQLite"]
+    C --> L["📦 Supabase Storage"]
+    E --> M["⚙️ Celery + Redis-compatible Broker"]
+    C --> N["📊 Evaluation Engine"]
+```
+
+### Technology Stack
+
+| Layer | Technologies |
+|---|---|
+| Frontend | React, TypeScript, Vite |
+| Backend | Python 3.12, FastAPI |
+| Database | PostgreSQL, SQLite |
+| ORM & Migrations | SQLAlchemy, Alembic |
+| AI Providers | Google Gemini, OpenAI |
+| Retrieval | TF-IDF, Chroma, Sentence Transformers |
+| Knowledge Graph | NetworkX |
+| Background Jobs | Celery, Redis-compatible broker |
+| Authentication | JWT |
+| Testing | Pytest, Vitest |
+| Deployment | Vercel, Render |
+
+---
+
+## 🔄 How It Works
+
+1. **Upload:** A user uploads an insurance-related document.
+2. **Extract:** The backend extracts text and creates document chunks.
+3. **Process:** The processing pipeline extracts structured information.
+4. **Index:** Extracted content becomes available for retrieval.
+5. **Connect:** The knowledge graph organizes document and entity relationships.
+6. **Ask:** The user submits a question through the AI Assistant.
+7. **Retrieve:** Relevant document chunks are retrieved.
+8. **Generate:** The configured AI provider generates an answer with supporting evidence.
+9. **Evaluate:** Labeled examples can be used to assess extraction and retrieval performance.
+
+---
+
+## 🚀 Live Application
+
+| Component | Link |
+|---|---|
+| 🌐 Frontend | [InsureGraph AI — Live Demo](https://insuregraph-ai-seven.vercel.app/) |
+| ⚙️ Backend API | [Render API](https://insuregraph-api.onrender.com/) |
+| 📘 API Documentation | [Swagger UI](https://insuregraph-api.onrender.com/docs) |
+| 💻 Source Code | [GitHub Repository](https://github.com/sandeep-rathod-2004/insuregraph-ai) |
+
+**Note:** The backend uses a free hosting instance that may spin down during inactivity. Initial requests can take longer while the service wakes up. Availability of external AI providers and background workers depends on their configuration and runtime status.
+
+---
+
+## 💻 Local Installation
+
+### Prerequisites
+
+- Python 3.12
+- Node.js 20 or newer
+- npm
+- Git
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/sandeep-rathod-2004/insuregraph-ai.git
+
+cd insuregraph-ai
+```
+
+### 2. Configure the backend
 
 ```powershell
 cd backend
+
 py -3.12 -m venv .venv
+
 .\.venv\Scripts\Activate.ps1
+
 pip install -r requirements.txt
+
 Copy-Item .env.example .env
 ```
 
-In `backend/.env`, set:
+### 3. Configure environment variables
+
+Update `backend/.env`:
 
 ```dotenv
 AI_PROVIDER=gemini
 GEMINI_MODEL=gemini-3.5-flash-lite
 GEMINI_TIMEOUT_SECONDS=30
 GEMINI_MAX_RETRIES=2
+
 DATABASE_URL=sqlite:///./insuregraph.db
 DATABASE_AUTO_CREATE=true
+
 AUTH_ENABLED=true
-JWT_SECRET=<random secret of at least 32 characters>
+JWT_SECRET=YOUR_RANDOM_SECRET
+
 CELERY_ENABLED=false
 ```
 
-Generate a secret locally with `python -c "import secrets; print(secrets.token_urlsafe(48))"` and place it in `backend/.env`; do not commit it. The API refuses to start when authentication is enabled without a sufficiently long secret.
+Generate a secure JWT secret locally:
 
-Set `GEMINI_API_KEY` in `backend/.env` for Gemini. If using OpenAI, set `AI_PROVIDER=openai` and configure `OPENAI_API_KEY` and `OPENAI_MODEL`. Keep provider keys server-side and never commit them.
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
 
-Start the API:
+Configure your Gemini API key in the backend environment:
 
-```powershell
+```dotenv
+GEMINI_API_KEY=YOUR_GEMINI_API_KEY
+```
+
+For OpenAI, configure:
+
+```dotenv
+AI_PROVIDER=openai
+OPENAI_API_KEY=YOUR_OPENAI_API_KEY
+OPENAI_MODEL=YOUR_SUPPORTED_MODEL
+```
+
+**Security:** Never commit `.env` files, API keys, JWT secrets, or sensitive documents to GitHub.
+
+### 4. Start the backend
+
+From the `backend` directory:
+
+```bash
 uvicorn app.main:app --reload
 ```
 
-In another terminal:
+Backend:
 
-```powershell
+`http://localhost:8000`
+
+API documentation:
+
+`http://localhost:8000/docs`
+
+### 5. Start the frontend
+
+Open another terminal:
+
+```bash
 cd frontend
+
 npm ci
+
 npm run dev
 ```
 
-Open `http://localhost:5173`; API docs are at `http://localhost:8000/docs`.
+Frontend:
 
-## PostgreSQL and background workers
+`http://localhost:5173`
 
-Set `DATABASE_URL` to a PostgreSQL SQLAlchemy URL and apply schema migrations before starting the API:
+---
+
+## 🐘 PostgreSQL & Background Workers
+
+For PostgreSQL, configure `DATABASE_URL` and apply migrations:
 
 ```powershell
 cd backend
+
 alembic upgrade head
 ```
 
-For Redis/Celery, configure `REDIS_URL`, set `CELERY_ENABLED=true`, then run:
+For optional Celery background processing, configure Redis-compatible broker settings and enable Celery:
 
-```powershell
+```dotenv
+CELERY_ENABLED=true
+REDIS_URL=YOUR_REDIS_URL
+```
+
+Start a worker:
+
+```bash
 celery -A app.celery_app.celery_app worker --loglevel=INFO --pool=solo
 ```
 
-Uploads at or above `ASYNC_PROCESSING_THRESHOLD_MB` are queued. Their status and progress are available from the document endpoints.
+Uploads at or above `ASYNC_PROCESSING_THRESHOLD_MB` are queued for asynchronous processing.
 
-## Authentication
+---
 
-Authentication is enabled by default. Provide a randomly generated `JWT_SECRET` of at least 32 characters, register a user via `POST /api/auth/register`, and send the returned bearer token on protected API requests. The web app stores the token for the current browser session only. To run an unauthenticated local demo, explicitly set `AUTH_ENABLED=false`; never expose that mode to a network. The Compose API port is bound to loopback by default.
+## 📊 Reproducible Evaluation
 
-The Compose Neo4j ports are bound to loopback. Before starting the Compose stack,
-set `NEO4J_PASSWORD` in the project `.env` or shell environment to an operator-
-provided password accepted by Neo4j; there is no committed default credential.
-The optional graph mirror also requires matching `NEO4J_URI`, `NEO4J_USER`, and
-`NEO4J_PASSWORD` values in `backend/.env`.
+InsureGraph AI includes a versioned synthetic evaluation dataset.
 
-## AI providers
-
-Gemini is selected by default (`AI_PROVIDER=gemini`). Set `GEMINI_API_KEY` and optionally `GEMINI_MODEL`, `GEMINI_TIMEOUT_SECONDS`, and `GEMINI_MAX_RETRIES`. Google currently documents `gemini-3.5-flash-lite` as a stable model with structured-output support. The previously configured `gemini-2.5-flash` is deprecated and, as of December 1, 2026, requests are routed to `gemini-3.5-flash-lite`; update the model setting to avoid relying on that compatibility routing. See Google's [Gemini 3.5 Flash-Lite model details](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite), [structured output guide](https://ai.google.dev/gemini-api/docs/structured-output), and [deprecation schedule](https://ai.google.dev/gemini-api/docs/deprecations).
-
-To use OpenAI, set `AI_PROVIDER=openai` and configure `OPENAI_API_KEY` and `OPENAI_MODEL`. `GET /api/llm/status` reports the selected provider and token usage without returning credentials; `POST /api/llm/validate` explicitly checks model access. Chat distinguishes cited document-grounded answers, general AI answers, and insufficient document evidence. Provider failures and invalid citations return structured errors; chat does not present local excerpts as generated answers. Extraction marks heuristic fallback and provider errors in metadata.
-
-Live integration tests are opt-in and separate for Gemini and OpenAI; see [TESTING.md](./TESTING.md). Do not commit credentials. Live integration is NOT VERIFIED unless tests have run successfully against a real configured provider.
-
-## Reproducible evaluation
-
-The versioned synthetic fixture includes labeled insurance entities, relationships, and relevant chunks. Run it offline from `backend`:
+Run offline evaluation from the backend directory:
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.evaluation --dataset data\samples\golden_dataset.json
 ```
 
-By default this uses deterministic local extraction/answer fallback and does not call an AI provider. To explicitly permit configured provider calls, add `--allow-provider`. See [EVALUATION_METHODOLOGY.md](./EVALUATION_METHODOLOGY.md) for formulas and interpretation; heuristic overlap is not semantic correctness.
+By default, this uses deterministic local extraction and answer fallback and does not call an AI provider.
 
-## Tests
+To explicitly permit configured provider calls:
+
+```bash
+python -m app.evaluation --dataset data/samples/golden_dataset.json --allow-provider
+```
+
+See [Evaluation Methodology](./EVALUATION_METHODOLOGY.md) for metric definitions and interpretation.
+
+**Important:** Heuristic overlap and similarity metrics are diagnostic measures, not proof of semantic correctness.
+
+---
+
+## 🧪 Testing
+
+### Backend
 
 ```powershell
 cd backend
+
 .\.venv\Scripts\python.exe -m pytest -q
-cd ..\frontend
+```
+
+### Frontend
+
+```bash
+cd frontend
+
 npm test
+
 npm run build
 ```
 
-See [TESTING.md](./TESTING.md), [ENVIRONMENT_SETUP.md](./ENVIRONMENT_SETUP.md), [DEPLOYMENT.md](./DEPLOYMENT.md), [API_DOCUMENTATION.md](./API_DOCUMENTATION.md), and [ARCHITECTURE.md](./ARCHITECTURE.md).
+Additional documentation:
 
-## Demo walkthrough
+- [Testing Guide](./TESTING.md)
+- [Environment Setup](./ENVIRONMENT_SETUP.md)
+- [Deployment Guide](./DEPLOYMENT.md)
+- [API Documentation](./API_DOCUMENTATION.md)
+- [Architecture](./ARCHITECTURE.md)
 
-Run the API and frontend using the local setup above. In the Documents tab,
-upload a **synthetic, non-sensitive** text file containing a policy number,
-insured party, coverage, deductible, and claim. Then:
+---
 
-1. Ask the AI Assistant a question answerable from that document and inspect the retrieved source chunks and generation mode.
-2. Search the Knowledge Graph for a policy or claim ID; distinguish source-extracted relationships from inferred co-occurrence.
-3. Open Evaluation and run a versioned labeled dataset. Inspect retrieval rankings, extraction evidence, metric methods, and unavailable/skipped statuses.
-4. For repeatable offline evaluation without starting the UI, run the CLI command above.
+## 🔒 Security & Limitations
 
-No application screenshots are included in this workspace. Capture screenshots
-from your local synthetic-data demo before adding portfolio images; do not use
-customer documents or imply that mock/live-unverified results came from a
-production service.
+InsureGraph AI is an engineering demonstration. Before using it with real insurance or customer information, additional security and operational work is required.
 
-## Verification status
+Current known limitations include:
 
-Latest local run: backend **64 passed, 9 skipped**; frontend **5 passed**;
-TypeScript/production build and Python compilation passed. Alembic
-`upgrade head`/`check` passed against a disposable SQLite database. The nine
-skips were six opt-in OpenAI tests, two opt-in Gemini tests, and one live
-PostgreSQL/Redis worker-crash test. A Gemini key is configured, but
-`INSUREGRAPH_RUN_LIVE_GEMINI_TESTS` is disabled; **no live Gemini request was
-performed**, and live Gemini integration remains **NOT VERIFIED**. The local
-`GEMINI_MODEL=gemini-2.5-flash` setting is deprecated; Google currently
-auto-routes it to `gemini-3.5-flash-lite`. PostgreSQL migration behavior and
-live crash recovery were not verified in this phase.
+- Original files and extracted text are not application-encrypted at rest.
+- Authentication does not currently include MFA, email verification, password recovery, or role-based access control.
+- Rate limiting is process-local.
+- OCR requires a working Tesseract installation.
+- Live AI provider integration must be independently verified.
+- Embedding similarity and LLM-judge scores are not proof of answer correctness.
+- Production-grade observability and malware scanning are not implemented as active services.
+- Optional Neo4j and other infrastructure integrations are not active application services.
 
-## Current limitations
+Use synthetic, non-sensitive documents for demonstrations.
 
-- The default Docker Compose file does not provision PostgreSQL or Redis; configure dedicated services and apply migrations for a durable deployment.
-- The stored original file and extracted text are not application-encrypted at rest. Use encrypted storage/volumes and appropriate database access controls before handling sensitive content.
-- Authentication currently provides accounts and tenant ownership but not roles, email verification, password recovery, or MFA.
-- Rate limiting is process-local and not shared across multiple workers or replicas.
-- Chroma deletion can fail during an outage; the API reports `vectors_deleted=false` and retrieval continues to filter against durable chunk rows.
-- Faithfulness and relevance token overlaps are heuristic diagnostics. Embedding similarity and LLM-judge scores are not proof of grounded correctness; validated human review remains necessary.
-- OCR depends on a working Tesseract installation. Legacy DOC/PPT/XLS binary files are rejected.
-- LangGraph, Neo4j, object storage, malware scanning, and production-grade observability are not implemented as active services.
+---
 
-Never commit `.env` files or upload sensitive documents to an untrusted deployment.
+## 🗺️ Future Improvements
+
+Potential areas for further development:
+
+- Interactive graph visualization
+- Advanced document comparison
+- Improved evaluation dashboards
+- Human-in-the-loop review workflows
+- More comprehensive observability
+- Stronger document protection and access controls
+- Expanded automated integration testing
+
+---
+
+## 👨‍💻 Author
+
+**Sandeep Rathod**
+
+B.Tech — Computer Science and Engineering
+
+Interested in Full Stack Development, AI Engineering, Generative AI, and building practical AI-powered applications.
+
+<p>
+  <a href="https://github.com/sandeep-rathod-2004">
+    <img src="https://img.shields.io/badge/GitHub-Sandeep_Rathod-181717?style=for-the-badge&logo=github" alt="GitHub Profile"/>
+  </a>
+</p>
+
+---
+
+## ⭐ Support
+
+If you find this project interesting, consider giving the repository a ⭐ on GitHub.
+
+<p align="center">
+  <strong>Built with Python, React, and Generative AI.</strong><br/>
+  <sub>Turning unstructured insurance documents into connected, evidence-grounded intelligence.</sub>
+</p>
