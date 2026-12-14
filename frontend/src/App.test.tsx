@@ -361,6 +361,122 @@ describe("InsureGraph workspace", () => {
     expect(queryBody).toEqual({ entity: "Query root", depth: 3, algorithm: "bfs" });
   });
 
+  it("shows a MENTIONS-only traversal in Document Mentions, not Identified relationships", async () => {
+    const originalFetch = vi.mocked(fetch);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) {
+        return response({
+          nodes: [
+            { id: "document:doc-mention", label: "source-report.pdf", type: "DOCUMENT" },
+            { id: "UNIVERSITY:EXAMPLE", label: "Example University", type: "UNIVERSITY" }
+          ],
+          edges: [{
+            source: "document:doc-mention",
+            target: "UNIVERSITY:EXAMPLE",
+            relation: "MENTIONS",
+            document_id: "doc-mention",
+            evidence_text: "The report names Example University."
+          }]
+        });
+      }
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Search an entity" }), {
+      target: { value: "Example University" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+
+    const mentionsHeading = await screen.findByRole("heading", { name: "Document Mentions" });
+    const mentionsSection = mentionsHeading.closest("section");
+    expect(mentionsSection?.textContent).toContain("source-report.pdf");
+    expect(mentionsSection?.textContent).toContain("Example University");
+    expect(mentionsSection?.textContent).toContain("The report names Example University.");
+    expect(mentionsSection?.textContent).toContain("not asserted or inferred relationships");
+    expect(screen.queryByRole("heading", { name: "Identified relationships" })).toBeNull();
+    expect(screen.queryByText("Source-extracted")).toBeNull();
+  });
+
+  it("keeps document mentions separate from extracted and inferred traversal relationships", async () => {
+    const originalFetch = vi.mocked(fetch);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) {
+        return response({
+          nodes: [
+            { id: "document:doc-mixed", label: "mixed-source.pdf", type: "DOCUMENT" },
+            { id: "ENTITY:ROOT", label: "Root entity", type: "ENTITY" },
+            { id: "POLICY:RELATED", label: "Related policy", type: "POLICY" },
+            { id: "ENTITY:COOCCURRING", label: "Co-occurring entity", type: "ENTITY" }
+          ],
+          edges: [
+            {
+              source: "document:doc-mixed",
+              target: "ENTITY:ROOT",
+              relation: "MENTIONS",
+              document_id: "doc-mixed",
+              evidence_text: "Source mention evidence."
+            },
+            {
+              source: "ENTITY:ROOT",
+              target: "POLICY:RELATED",
+              relation: "LINKED_TO",
+              provenance: "extracted",
+              evidence_text: "Extracted relationship evidence."
+            },
+            {
+              source: "ENTITY:ROOT",
+              target: "ENTITY:COOCCURRING",
+              relation: "CO_OCCURS",
+              provenance: "inferred",
+              inferred: true,
+              document_id: "doc-mixed"
+            }
+          ]
+        });
+      }
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Search an entity" }), {
+      target: { value: "Root entity" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+
+    const mentionsSection = (await screen.findByRole("heading", { name: "Document Mentions" })).closest("section");
+    const relationshipsSection = screen.getByRole("heading", { name: "Identified relationships" }).closest("section");
+    expect(mentionsSection?.textContent).toContain("mixed-source.pdf");
+    expect(mentionsSection?.textContent).toContain("Source mention evidence.");
+    expect(mentionsSection?.textContent).not.toContain("LINKED_TO");
+    expect(relationshipsSection?.textContent).toContain("Extracted relationship evidence.");
+    expect(relationshipsSection?.textContent).toContain("Source-extracted");
+    expect(relationshipsSection?.textContent).toContain("Inferred co-occurrence");
+    expect(relationshipsSection?.textContent).not.toContain("Source mention evidence.");
+  });
+
+  it("shows an empty state when an Explore traversal returns no edges", async () => {
+    const originalFetch = vi.mocked(fetch);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) {
+        return response({ nodes: [], edges: [], message: "No matching entity found." });
+      }
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Search an entity" }), {
+      target: { value: "Unknown entity" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+
+    expect(await screen.findByRole("heading", { name: "No traversal edges found" })).toBeTruthy();
+    expect(screen.getByText("No matching entity found.")).toBeTruthy();
+  });
+
   it("shows validation for a blank graph search without making an API request", async () => {
     const originalFetch = vi.mocked(fetch);
     const graphQueryRequests: string[] = [];

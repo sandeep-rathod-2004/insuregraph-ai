@@ -1160,6 +1160,28 @@ export default function App() {
 
   const displayedGraph = graphResult || graph;
   const graphEdges = displayedGraph.edges;
+  const graphNodesById = new Map(displayedGraph.nodes.map((node) => [node.id, node]));
+  const graphMentions = graphEdges
+    .filter((edge) => edge.relation === "MENTIONS")
+    .map((edge) => {
+      const sourceNode = graphNodesById.get(edge.source);
+      const targetNode = graphNodesById.get(edge.target);
+      const sourceIsDocument = sourceNode?.type?.toUpperCase() === "DOCUMENT";
+      const targetIsDocument = targetNode?.type?.toUpperCase() === "DOCUMENT";
+      const documentNode = sourceIsDocument ? sourceNode : targetIsDocument ? targetNode : undefined;
+      const entityNode = documentNode === sourceNode
+        ? targetNode
+        : documentNode === targetNode
+          ? sourceNode
+          : targetNode;
+
+      return {
+        edge,
+        sourceDocument: documentNode?.label || edge.document_id || documentNode?.id || edge.source,
+        extractedEntity: entityNode?.label || entityNode?.id || edge.target
+      };
+    });
+  const identifiedRelationships = graphEdges.filter((edge) => edge.relation && edge.relation !== "MENTIONS");
   const graphNodeLabels = displayedGraph.nodes.reduce((labels, node) => {
     labels[node.id] = node.label || node.id;
     return labels;
@@ -1460,13 +1482,40 @@ export default function App() {
             </form>
             {graphQueryLoading && <p role="status">Searching the knowledge graph…</p>}
             {graphQueryError && <p className="notice error" role="alert">{graphQueryError}</p>}
-            {graphResult?.message && <p className="notice" role="status">{graphResult.message}</p>}
-            {graphEdges.filter((edge) => edge.relation && edge.relation !== "MENTIONS").length > 0 &&
+            {graphResult && graphEdges.length === 0 && (
+              <section className="graph-evidence" role="status">
+                <h3>No traversal edges found</h3>
+                <p>{graphResult.message || "No document mentions or relationships were returned. Try exploring a different entity."}</p>
+              </section>
+            )}
+            {graphResult?.message && graphEdges.length > 0 && <p className="notice" role="status">{graphResult.message}</p>}
+            {graphMentions.length > 0 &&
+              <section className="graph-evidence">
+                <h3>Document Mentions</h3>
+                <p>These links show entities mentioned in source documents; they are not asserted or inferred relationships.</p>
+                {graphMentions.length > 30 && <p>Showing the first 30 of {graphMentions.length} document mentions.</p>}
+                <div className="graph-edge-list">
+                  {graphMentions.slice(0, 30).map(({ edge, sourceDocument, extractedEntity }, index) =>
+                    <article className="graph-edge" key={`${edge.document_id}-${edge.source}-${edge.target}-${index}`}>
+                      <small>Source document</small>
+                      <strong>{sourceDocument}</strong>
+                      <span className="relationship-label">MENTIONS</span>
+                      <small>Extracted entity</small>
+                      <strong>{extractedEntity}</strong>
+                      {edge.evidence_text && <blockquote>{edge.evidence_text}</blockquote>}
+                      {edge.document_id && <small>Document ID: {edge.document_id}</small>}
+                      {Number.isInteger(edge.start_char) && Number.isInteger(edge.end_char) &&
+                        <small>Evidence characters {edge.start_char}–{edge.end_char}</small>}
+                    </article>
+                  )}
+                </div>
+              </section>}
+            {identifiedRelationships.length > 0 &&
               <section className="graph-evidence">
                 <h3>Identified relationships</h3>
                 <p>Extracted relationships quote source evidence. Co-occurrence links are inferred and are not asserted facts.</p>
                 <div className="graph-edge-list">
-                  {graphEdges.filter((edge) => edge.relation && edge.relation !== "MENTIONS").slice(0, 30).map((edge, index) =>
+                  {identifiedRelationships.slice(0, 30).map((edge, index) =>
                     <article className="graph-edge" key={`${edge.document_id}-${edge.relation}-${index}`}>
                       <strong>{graphNodeLabels[edge.asserted_source || edge.source] || edge.asserted_source || edge.source}</strong>
                       <span className="relationship-label">{edge.relation}</span>
