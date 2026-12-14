@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App, { AssistantErrorBoundary } from "./App";
+import vercelConfig from "../vercel.json";
 
 function response(data: unknown, ok = true, status = ok ? 200 : 500) {
   return { ok, status, json: async () => data };
@@ -739,6 +740,22 @@ describe("InsureGraph workspace", () => {
     expect(await screen.findByRole("heading", { name: "Knowledge Graph" })).toBeTruthy();
     expect(window.location.pathname).toBe("/knowledge-graph");
     expect(sessionStorage.getItem("insuregraph.access_token")).toBe("test-session-token");
+  });
+
+  it("rewrites only supported non-root SPA paths to the Vite app shell", () => {
+    const spaPaths = [
+      "/documents",
+      "/ai-assistant",
+      "/chat-history",
+      "/knowledge-graph",
+      "/evaluation",
+      "/golden-datasets",
+      "/workflow",
+      "/settings"
+    ];
+    expect(vercelConfig.rewrites).toEqual(
+      spaPaths.map((source) => ({ source, destination: "/index.html" }))
+    );
   });
 
   it("maps every workspace section to its URL", async () => {

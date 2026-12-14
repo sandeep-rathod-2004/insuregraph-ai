@@ -1,0 +1,12 @@
+{
+  "rewrites": [
+    { "source": "/documents", "destination": "/index.html" },
+    { "source": "/ai-assistant", "destination": "/index.html" },
+    { "source": "/chat-history", "destination": "/index.html" },
+    { "source": "/knowledge-graph", "destination": "/index.html" },
+    { "source": "/evaluation", "destination": "/index.html" },
+    { "source": "/golden-datasets", "destination": "/index.html" },
+    { "source": "/workflow", "destination": "/index.html" },
+    { "source": "/settings", "destination": "/index.html" }
+  ]
+}
