@@ -1,17 +1,19 @@
 import asyncio
 import logging
+import mimetypes
 import os
 import re
 import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
 
 import networkx as nx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from redis import Redis
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -68,6 +70,7 @@ from .state import state
 from .storage import (
     InvalidSourceKeyError,
     StorageError,
+    read_source,
     remove_source,
     save_source,
     source_exists,
@@ -557,6 +560,43 @@ def list_documents(user: User | None = Depends(current_user), db: Session = Depe
 def get_document(document_id: str, user: User | None = Depends(current_user), db: Session = Depends(get_db)):
     document = _get_document(db, document_id, user)
     return document_to_dict(document) | {"error": document.error}
+
+
+@app.get("/api/documents/{document_id}/file")
+def get_document_file(document_id: str, user: User | None = Depends(current_user), db: Session = Depends(get_db)):
+    document = _get_document(db, document_id, user)
+    if not document.source_path:
+        raise HTTPException(status_code=410, detail="The original document file is unavailable.")
+
+    try:
+        content = read_source(document.source_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=410, detail="The original document file is unavailable.") from exc
+    except (InvalidSourceKeyError, StorageError) as exc:
+        logger.warning("Original document read failed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Document storage is temporarily unavailable.") from exc
+
+    filename = re.sub(r"[\r\n\\/]", "_", document.filename)
+    fallback_filename = re.sub(r"[^A-Za-z0-9._ -]", "_", filename).strip(" .") or "document"
+    encoded_filename = quote(filename, safe="")
+    is_pdf = filename.lower().endswith(".pdf") and content.startswith(b"%PDF-")
+    disposition = "inline" if is_pdf else "attachment"
+    media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    if filename.lower().endswith(".pdf"):
+        media_type = "application/pdf" if is_pdf else "application/octet-stream"
+
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": (
+                f"{disposition}; filename=\"{fallback_filename}\"; "
+                f"filename*=UTF-8''{encoded_filename}"
+            ),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.get("/api/documents/{document_id}/preview")

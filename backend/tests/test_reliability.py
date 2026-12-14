@@ -1444,10 +1444,108 @@ def test_authenticated_routes_enforce_tenant_ownership(api_client, monkeypatch):
         files=[("files", ("owned.txt", b"Policy PL-123 is active.", "text/plain"))],
     )
     assert uploaded.status_code == 200
+    document_id = uploaded.json()["results"][0]["id"]
     assert len(client.get("/api/documents", headers={"Authorization": f"Bearer {token}"}).json()) == 1
+    owned_file = client.get(
+        f"/api/documents/{document_id}/file",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert owned_file.status_code == 200
+    assert owned_file.content == b"Policy PL-123 is active."
+    assert owned_file.headers["content-disposition"].startswith("attachment;")
     other = client.post("/api/auth/register", json={"email": "other@example.test", "password": "another-long-password-123"})
     other_token = other.json()["access_token"]
     assert client.get("/api/documents", headers={"Authorization": f"Bearer {other_token}"}).json() == []
+    assert client.get(
+        f"/api/documents/{document_id}/file",
+        headers={"Authorization": f"Bearer {other_token}"},
+    ).status_code == 404
+
+
+def test_original_document_file_previews_pdf_and_downloads_other_types(api_client, monkeypatch):
+    client, session_factory, _engine, main, _auth, _providers = api_client
+    pdf_source = "supabase://test/pdf"
+    text_source = "supabase://test/text"
+    renamed_source = "supabase://test/renamed"
+    missing_signature_source = "supabase://test/missing-signature"
+    with session_factory() as db:
+        db.add_all([
+            Document(
+                id="preview-pdf-document",
+                owner_id=None,
+                filename="3rd sem result (1).pdf",
+                source_path=pdf_source,
+                status="COMPLETED",
+            ),
+            Document(
+                id="preview-text-document",
+                owner_id=None,
+                filename="notes.txt",
+                source_path=text_source,
+                status="COMPLETED",
+            ),
+            Document(
+                id="renamed-non-pdf-document",
+                owner_id=None,
+                filename="renamed.html.pdf",
+                source_path=renamed_source,
+                status="COMPLETED",
+            ),
+            Document(
+                id="missing-signature-document",
+                owner_id=None,
+                filename="missing-signature.pdf",
+                source_path=missing_signature_source,
+                status="COMPLETED",
+            ),
+            Document(
+                id="missing-source-document",
+                owner_id=None,
+                filename="missing.pdf",
+                source_path=None,
+                status="COMPLETED",
+            ),
+        ])
+        db.commit()
+    monkeypatch.setattr(
+        main,
+        "read_source",
+        lambda source: {
+            pdf_source: b"%PDF-1.7 test",
+            text_source: b"Original notes",
+            renamed_source: b"<html>Not a PDF</html>",
+            missing_signature_source: b"",
+        }[source],
+    )
+
+    pdf_response = client.get("/api/documents/preview-pdf-document/file")
+    assert pdf_response.status_code == 200
+    assert pdf_response.content == b"%PDF-1.7 test"
+    assert pdf_response.headers["content-type"] == "application/pdf"
+    assert pdf_response.headers["content-disposition"].startswith("inline;")
+    assert "3rd%20sem%20result%20%281%29.pdf" in pdf_response.headers["content-disposition"]
+    assert pdf_response.headers["cache-control"] == "private, no-store"
+    assert pdf_response.headers["x-content-type-options"] == "nosniff"
+
+    renamed_response = client.get("/api/documents/renamed-non-pdf-document/file")
+    assert renamed_response.status_code == 200
+    assert renamed_response.content == b"<html>Not a PDF</html>"
+    assert renamed_response.headers["content-type"] == "application/octet-stream"
+    assert renamed_response.headers["content-disposition"].startswith("attachment;")
+
+    missing_signature_response = client.get("/api/documents/missing-signature-document/file")
+    assert missing_signature_response.status_code == 200
+    assert missing_signature_response.content == b""
+    assert missing_signature_response.headers["content-type"] == "application/octet-stream"
+    assert missing_signature_response.headers["content-disposition"].startswith("attachment;")
+
+    text_response = client.get("/api/documents/preview-text-document/file")
+    assert text_response.status_code == 200
+    assert text_response.content == b"Original notes"
+    assert text_response.headers["content-disposition"].startswith("attachment;")
+
+    missing_response = client.get("/api/documents/missing-source-document/file")
+    assert missing_response.status_code == 410
 
 
 def test_redis_outage_returns_persisted_queue_error(api_client, monkeypatch):

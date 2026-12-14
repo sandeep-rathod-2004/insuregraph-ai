@@ -1,16 +1,53 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App, { AssistantErrorBoundary } from "./App";
 
 function response(data: unknown, ok = true, status = ok ? 200 : 500) {
   return { ok, status, json: async () => data };
 }
 
+function blobResponse(blob: Blob) {
+  return { ok: true, status: 200, json: async () => ({}), blob: async () => blob };
+}
+
+function stubObjectUrls() {
+  const createObjectURL = vi.fn((_blob: Blob) => "blob:document-file");
+  const revokeObjectURL = vi.fn((_url: string) => undefined);
+  const TestURL = class extends URL {};
+  Object.assign(TestURL, { createObjectURL, revokeObjectURL });
+  vi.stubGlobal("URL", TestURL);
+  return { createObjectURL, revokeObjectURL };
+}
+
+function installDocumentApi(
+  documents: unknown[],
+  fileHandler: (init?: RequestInit) => Promise<unknown>,
+) {
+  const fileCalls: Array<{ url: string; init?: RequestInit }> = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/health")) return response({
+      status: "ok",
+      auth_required: true,
+      processing_ready: true
+    });
+    if (url.endsWith("/api/documents")) return response(documents);
+    if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+    if (url.endsWith("/api/evaluation/metrics")) return response({});
+    if (url.endsWith("/api/documents/doc-pdf/file") || url.endsWith("/api/documents/doc-text/file")) {
+      fileCalls.push({ url, init });
+      return fileHandler(init);
+    }
+    return response({});
+  }));
+  return fileCalls;
+}
+
 function workspaceDocuments() {
   return [
-    { id: "doc-1", chunks: 4 },
-    { id: "doc-2", chunks: 4 },
-    { id: "doc-3", chunks: 4 }
+    { id: "doc-1", filename: "policy-1.pdf", chunks: 4, status: "COMPLETED" },
+    { id: "doc-2", filename: "policy-2.pdf", chunks: 4, status: "COMPLETED" },
+    { id: "doc-3", filename: "policy-3.pdf", chunks: 4, status: "COMPLETED" }
   ];
 }
 
@@ -121,6 +158,7 @@ describe("InsureGraph workspace", () => {
     cleanup();
     sessionStorage.clear();
     window.history.replaceState({}, "", "/");
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -131,6 +169,101 @@ describe("InsureGraph workspace", () => {
     const requestUrls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
     expect(requestUrls.filter((url) => url.endsWith("/api/health"))).toHaveLength(1);
     expect(requestUrls.filter((url) => url.endsWith("/api/llm/status"))).toHaveLength(1);
+  });
+
+  it("loads an authenticated PDF preview and exposes the original download", async () => {
+    let resolveFile!: (value: unknown) => void;
+    const pendingFile = new Promise<unknown>((resolve) => {
+      resolveFile = resolve;
+    });
+    const fileCalls = installDocumentApi([{
+      id: "doc-pdf",
+      filename: "3rd sem result (1).pdf",
+      status: "COMPLETED",
+      characters: 30,
+      chunks: 2,
+      entities: 1
+    }], () => pendingFile);
+    const { createObjectURL } = stubObjectUrls();
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Documents" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Preview 3rd sem result (1).pdf" }));
+
+    expect(await screen.findByText("Loading document preview…")).toBeTruthy();
+    await act(async () => {
+      resolveFile(blobResponse(new Blob(["%PDF-1.7"], { type: "application/pdf" })));
+    });
+
+    expect(await screen.findByTitle("PDF preview: 3rd sem result (1).pdf")).toBeTruthy();
+    expect(createObjectURL).toHaveBeenCalledOnce();
+    expect(screen.getByRole("link", { name: "Download original" }).getAttribute("download"))
+      .toBe("3rd sem result (1).pdf");
+    expect(new Headers(fileCalls[0].init?.headers).get("Authorization"))
+      .toBe("Bearer test-session-token");
+  });
+
+  it("downloads non-PDF source files with the original filename", async () => {
+    const fileCalls = installDocumentApi([{
+      id: "doc-text",
+      filename: "notes.txt",
+      status: "COMPLETED",
+      chunks: 1
+    }], async () => blobResponse(new Blob(["Original notes"], { type: "text/plain" })));
+    stubObjectUrls();
+    let downloadName = "";
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      downloadName = this.download;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Documents" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Download notes.txt" }));
+
+    await waitFor(() => expect(downloadName).toBe("notes.txt"));
+    expect(fileCalls).toHaveLength(1);
+    expect(new Headers(fileCalls[0].init?.headers).get("Authorization"))
+      .toBe("Bearer test-session-token");
+  });
+
+  it("shows a clear empty-file state for a PDF with no content", async () => {
+    installDocumentApi([{
+      id: "doc-pdf",
+      filename: "empty.pdf",
+      status: "COMPLETED"
+    }], async () => blobResponse(new Blob([], { type: "application/pdf" })));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Documents" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Preview empty.pdf" }));
+
+    expect(await screen.findByText("This document has no file content to preview.")).toBeTruthy();
+  });
+
+  it("shows file API errors and lets the user retry a PDF preview", async () => {
+    let fileAttempt = 0;
+    installDocumentApi([{
+      id: "doc-pdf",
+      filename: "policy.pdf",
+      status: "COMPLETED"
+    }], async () => {
+      fileAttempt += 1;
+      return fileAttempt === 1
+        ? response({ detail: "The original document file is unavailable." }, false, 410)
+        : blobResponse(new Blob(["%PDF-1.7"], { type: "application/pdf" }));
+    });
+    stubObjectUrls();
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Documents" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Preview policy.pdf" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("The original document file is unavailable.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry preview" }));
+
+    expect(await screen.findByTitle("PDF preview: policy.pdf")).toBeTruthy();
+    expect(fileAttempt).toBe(2);
   });
 
   it("shows the selected Gemini provider settings", async () => {
@@ -160,6 +293,120 @@ describe("InsureGraph workspace", () => {
     expect(await screen.findByText("Claim CLM-501 is linked to Policy POL-501.")).toBeTruthy();
     expect(screen.getByText("Source-extracted")).toBeTruthy();
     expect(screen.getByText(/Source document: claim-501/)).toBeTruthy();
+  });
+
+  it("uses an accessible entity button to populate and query the graph explorer", async () => {
+    let queryBody: unknown;
+    const originalFetch = vi.mocked(fetch);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) {
+        queryBody = JSON.parse(String(init?.body));
+        return response({
+          nodes: [{ id: "CLAIM:CLM-501", label: "CLM-501", type: "CLAIM" }],
+          edges: []
+        });
+      }
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Explore CLM-501" }));
+
+    await waitFor(() => expect(queryBody).toEqual({
+      entity: "CLM-501",
+      depth: 3,
+      algorithm: "bfs"
+    }));
+    expect((screen.getByRole("textbox", { name: "Search an entity" }) as HTMLInputElement).value).toBe("CLM-501");
+  });
+
+  it("sends the Explore payload and renders only returned traversal nodes and edges", async () => {
+    let queryBody: unknown;
+    const originalFetch = vi.mocked(fetch);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) {
+        queryBody = JSON.parse(String(init?.body));
+        return response({
+          nodes: [
+            { id: "ENTITY:QUERY-ROOT", label: "Query root", type: "ENTITY" },
+            { id: "POLICY:QUERY-RELATED", label: "Query related", type: "POLICY" }
+          ],
+          edges: [{
+            source: "ENTITY:QUERY-ROOT",
+            target: "POLICY:QUERY-RELATED",
+            asserted_source: "ENTITY:QUERY-ROOT",
+            asserted_target: "POLICY:QUERY-RELATED",
+            relation: "LINKED_TO",
+            provenance: "extracted",
+            evidence_text: "Returned traversal evidence."
+          }]
+        });
+      }
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Search an entity" }), {
+      target: { value: "Query root" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+
+    expect(await screen.findByRole("button", { name: "Explore Query related" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Explore Query root" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Explore ENTITY-0" })).toBeNull();
+    expect(screen.getByText("Returned traversal evidence.")).toBeTruthy();
+    expect(queryBody).toEqual({ entity: "Query root", depth: 3, algorithm: "bfs" });
+  });
+
+  it("shows validation for a blank graph search without making an API request", async () => {
+    const originalFetch = vi.mocked(fetch);
+    const graphQueryRequests: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) {
+        graphQueryRequests.push(String(init?.method));
+        return response({ nodes: [], edges: [] });
+      }
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Enter an entity name to explore.");
+    expect(graphQueryRequests).toHaveLength(0);
+  });
+
+  it("disables graph controls while querying and displays API errors", async () => {
+    let resolveQuery: (value: ReturnType<typeof response>) => void = () => {};
+    const pendingQuery = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveQuery = resolve;
+    });
+    const originalFetch = vi.mocked(fetch);
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/graph/query")) return pendingQuery;
+      return originalFetch(input, init);
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Search an entity" }), {
+      target: { value: "CLM-501" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Explore" }));
+
+    const exploringButton = screen.getByRole("button", { name: "Exploring…" }) as HTMLButtonElement;
+    expect(exploringButton.disabled).toBe(true);
+    expect((screen.getByRole("textbox", { name: "Search an entity" }) as HTMLInputElement).disabled).toBe(true);
+
+    await act(async () => {
+      resolveQuery(response({ detail: "Graph query service unavailable." }, false, 503));
+      await pendingQuery;
+    });
+    expect((await screen.findByRole("alert")).textContent).toContain("Graph query service unavailable.");
+    expect(screen.getByRole("button", { name: "Explore" }).hasAttribute("disabled")).toBe(false);
   });
 
   it("separates calculated metrics from unavailable semantics and renders extraction evidence", async () => {
@@ -478,6 +725,104 @@ describe("InsureGraph workspace", () => {
       calls.filter((call) => call.url.endsWith("/api/documents")).length
     ).toBeGreaterThan(1));
     expect(sessionStorage.getItem("insuregraph.access_token")).toBe("valid-session-token");
+  });
+
+  it("initializes from a direct section URL and retains it after a refresh-equivalent remount", async () => {
+    window.history.replaceState({}, "", "/knowledge-graph");
+    const firstRender = render(<App />);
+    expect(await screen.findByRole("heading", { name: "Knowledge Graph" })).toBeTruthy();
+    expect(window.location.pathname).toBe("/knowledge-graph");
+
+    firstRender.unmount();
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Knowledge Graph" })).toBeTruthy();
+    expect(window.location.pathname).toBe("/knowledge-graph");
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBe("test-session-token");
+  });
+
+  it("maps every workspace section to its URL", async () => {
+    const sections = [
+      ["Overview", "/"],
+      ["Documents", "/documents"],
+      ["AI Assistant", "/ai-assistant"],
+      ["Chat History", "/chat-history"],
+      ["Knowledge Graph", "/knowledge-graph"],
+      ["Evaluation", "/evaluation"],
+      ["Golden Datasets", "/golden-datasets"],
+      ["Workflow", "/workflow"],
+      ["Settings", "/settings"]
+    ] as const;
+
+    render(<App />);
+    for (const [section, path] of sections) {
+      fireEvent.click(await screen.findByRole("button", { name: section }));
+      await waitFor(() => expect(window.location.pathname).toBe(path));
+      expect(screen.getByRole("heading", { name: section, level: 1 })).toBeTruthy();
+    }
+  });
+
+  it("restores sections with browser Back and Forward navigation", async () => {
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Overview", level: 1 })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Documents" }));
+    fireEvent.click(screen.getByRole("button", { name: "Knowledge Graph" }));
+    expect(window.location.pathname).toBe("/knowledge-graph");
+
+    await act(async () => {
+      window.history.back();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(await screen.findByRole("heading", { name: "Documents", level: 1 })).toBeTruthy();
+    expect(window.location.pathname).toBe("/documents");
+
+    await act(async () => {
+      window.history.back();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(await screen.findByRole("heading", { name: "Overview", level: 1 })).toBeTruthy();
+    expect(window.location.pathname).toBe("/");
+
+    await act(async () => {
+      window.history.forward();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(await screen.findByRole("heading", { name: "Documents", level: 1 })).toBeTruthy();
+    expect(window.location.pathname).toBe("/documents");
+  });
+
+  it("returns to the originally requested section after login", async () => {
+    sessionStorage.clear();
+    window.history.replaceState({}, "", "/evaluation");
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({
+        status: "ok",
+        auth_required: true,
+        processing_ready: true
+      });
+      if (url.endsWith("/api/auth/login")) {
+        return response({ access_token: "redirect-test-token", token_type: "bearer" });
+      }
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured" });
+      if (url.endsWith("/api/documents")) return response(workspaceDocuments());
+      if (url.endsWith("/api/graph")) return response(workspaceGraph());
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.change(screen.getByLabelText("Email address"), {
+      target: { value: "user@example.test" }
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "correct-test-password" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+
+    expect(await screen.findByRole("heading", { name: "Evaluation", level: 1 })).toBeTruthy();
+    expect(window.location.pathname).toBe("/evaluation");
+    expect(sessionStorage.getItem("insuregraph.access_token")).toBe("redirect-test-token");
   });
 
   it("clears the session and returns to the landing page on logout", async () => {
