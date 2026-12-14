@@ -510,18 +510,6 @@ export default function App() {
       if (graphResult.status === "fulfilled") setGraph(graphResult.value);
       if (metricsResult.status === "fulfilled") setEvaluationMetrics(metricsResult.value);
 
-      setHealth((currentHealth) => ({
-        ...currentHealth,
-        ...(documentsResult.status === "fulfilled" ? {
-          documents: documentsResult.value.length,
-          chunks: documentsResult.value.reduce(
-            (total, document) => total + (Number(document.chunks) || 0),
-            0
-          )
-        } : {}),
-        ...(graphResult.status === "fulfilled" ? { graph_nodes: graphResult.value.nodes.length } : {})
-      }));
-
       const failures = [
         documentsResult.status === "rejected" ? "documents" : null,
         graphResult.status === "rejected" ? "the knowledge graph" : null,
@@ -1269,6 +1257,10 @@ export default function App() {
     labels[node.id] = node.label || node.id;
     return labels;
   }, {} as Record<string, string>);
+  const indexedChunkCount = documents.reduce(
+    (total, document) => total + (Number(document.chunks) || 0),
+    0
+  );
   const activeEvaluationMetrics = evalData?.metrics || evaluationMetrics;
 
   const nav: Array<[WorkspaceSection, React.ComponentType<any>]> = [
@@ -1360,9 +1352,9 @@ export default function App() {
               </div>
             </section>
             <div className="metrics-grid">
-              <Metric icon={FileText} label="Documents" value={health.documents ?? 0} tone="lavender" />
-              <Metric icon={Database} label="Indexed chunks" value={health.chunks ?? 0} tone="blue" />
-              <Metric icon={Network} label="Graph nodes" value={health.graph_nodes ?? 0} tone="mint" />
+              <Metric icon={FileText} label="Documents" value={documents.length} tone="lavender" />
+              <Metric icon={Database} label="Indexed chunks" value={indexedChunkCount} tone="blue" />
+              <Metric icon={Network} label="Graph nodes" value={graph.nodes.length} tone="mint" />
               <Metric icon={Activity} label="Evaluation examples" value={evaluationMetrics?.examples ?? "—"} tone="coral" />
             </div>
             <SectionTitle title="Platform pipeline" subtitle="Live components in the end-to-end workflow" />

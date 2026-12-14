@@ -83,6 +83,32 @@ function workspaceGraph() {
   };
 }
 
+function overviewDocuments() {
+  return [
+    { id: "overview-1", filename: "one.pdf", chunks: 13, status: "COMPLETED" },
+    { id: "overview-2", filename: "two.pdf", chunks: 12, status: "COMPLETED" },
+    { id: "overview-3", filename: "three.pdf", chunks: 14, status: "COMPLETED" },
+    { id: "overview-4", filename: "four.pdf", chunks: 12, status: "COMPLETED" }
+  ];
+}
+
+function overviewGraph(nodeCount: number) {
+  return {
+    nodes: Array.from({ length: nodeCount }, (_, index) => ({
+      id: `OVERVIEW:${index}`,
+      label: `Overview ${index}`,
+      type: "ENTITY"
+    })),
+    edges: []
+  };
+}
+
+function dashboardMetricValue(label: string): string | null {
+  const card = Array.from(document.querySelectorAll(".metric-card"))
+    .find((item) => item.querySelector("span")?.textContent === label);
+  return card?.querySelector("strong")?.textContent || null;
+}
+
 describe("InsureGraph workspace", () => {
   beforeEach(() => {
     sessionStorage.clear();
@@ -174,9 +200,192 @@ describe("InsureGraph workspace", () => {
     render(<App />);
     expect(await screen.findByText("12")).toBeTruthy();
     expect(screen.getByText("7")).toBeTruthy();
+    expect(dashboardMetricValue("Documents")).toBe("3");
+    expect(dashboardMetricValue("Indexed chunks")).toBe("12");
+    expect(dashboardMetricValue("Graph nodes")).toBe("7");
+    expect(dashboardMetricValue("Evaluation examples")).toBe("—");
     const requestUrls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
     expect(requestUrls.filter((url) => url.endsWith("/api/health"))).toHaveLength(1);
     expect(requestUrls.filter((url) => url.endsWith("/api/llm/status"))).toHaveLength(1);
+  });
+
+  it("keeps loaded Overview counts when the delayed health response arrives afterward", async () => {
+    let resolveHealth!: (value: ReturnType<typeof response>) => void;
+    const pendingHealth = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveHealth = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return pendingHealth;
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) return response(overviewDocuments());
+      if (url.endsWith("/api/graph")) return response(overviewGraph(5));
+      if (url.endsWith("/api/evaluation/metrics")) return response({ examples: 2 });
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
+    await waitFor(() => {
+      expect(dashboardMetricValue("Documents")).toBe("4");
+      expect(dashboardMetricValue("Indexed chunks")).toBe("51");
+      expect(dashboardMetricValue("Graph nodes")).toBe("5");
+    });
+
+    await act(async () => {
+      resolveHealth(response({ status: "ok", auth_required: true, processing_ready: true }));
+    });
+
+    expect(dashboardMetricValue("Documents")).toBe("4");
+    expect(dashboardMetricValue("Indexed chunks")).toBe("51");
+    expect(dashboardMetricValue("Graph nodes")).toBe("5");
+    expect(dashboardMetricValue("Evaluation examples")).toBe("2");
+  });
+
+  it("applies document and graph counts when health finishes before dashboard data", async () => {
+    let resolveDocuments!: (value: ReturnType<typeof response>) => void;
+    let resolveGraph!: (value: ReturnType<typeof response>) => void;
+    const pendingDocuments = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveDocuments = resolve;
+    });
+    const pendingGraph = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveGraph = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) return pendingDocuments;
+      if (url.endsWith("/api/graph")) return pendingGraph;
+      if (url.endsWith("/api/evaluation/metrics")) return response({ examples: 3 });
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
+    expect(await screen.findByText("Backend connected")).toBeTruthy();
+    expect(dashboardMetricValue("Documents")).toBe("0");
+    expect(dashboardMetricValue("Indexed chunks")).toBe("0");
+    expect(dashboardMetricValue("Graph nodes")).toBe("0");
+
+    await act(async () => {
+      resolveDocuments(response(overviewDocuments()));
+      resolveGraph(response(overviewGraph(5)));
+    });
+
+    await waitFor(() => {
+      expect(dashboardMetricValue("Documents")).toBe("4");
+      expect(dashboardMetricValue("Indexed chunks")).toBe("51");
+      expect(dashboardMetricValue("Graph nodes")).toBe("5");
+    });
+    expect(dashboardMetricValue("Evaluation examples")).toBe("3");
+  });
+
+  it("keeps Overview counts stable when Refresh runs health and dashboard requests concurrently", async () => {
+    let healthCalls = 0;
+    let documentCalls = 0;
+    let graphCalls = 0;
+    let resolveRefreshHealth!: (value: ReturnType<typeof response>) => void;
+    let resolveRefreshDocuments!: (value: ReturnType<typeof response>) => void;
+    let resolveRefreshGraph!: (value: ReturnType<typeof response>) => void;
+    const pendingHealth = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveRefreshHealth = resolve;
+    });
+    const pendingDocuments = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveRefreshDocuments = resolve;
+    });
+    const pendingGraph = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveRefreshGraph = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        return healthCalls === 1
+          ? response({ status: "ok", auth_required: true })
+          : pendingHealth;
+      }
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) {
+        documentCalls += 1;
+        return documentCalls === 1 ? response(overviewDocuments()) : pendingDocuments;
+      }
+      if (url.endsWith("/api/graph")) {
+        graphCalls += 1;
+        return graphCalls === 1 ? response(overviewGraph(5)) : pendingGraph;
+      }
+      if (url.endsWith("/api/evaluation/metrics")) return response({ examples: 1 });
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
+    await waitFor(() => {
+      expect(dashboardMetricValue("Documents")).toBe("4");
+      expect(dashboardMetricValue("Indexed chunks")).toBe("51");
+      expect(dashboardMetricValue("Graph nodes")).toBe("5");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh workspace" }));
+    await waitFor(() => {
+      expect(healthCalls).toBe(2);
+      expect(documentCalls).toBe(2);
+      expect(graphCalls).toBe(2);
+    });
+    expect(dashboardMetricValue("Documents")).toBe("4");
+    expect(dashboardMetricValue("Indexed chunks")).toBe("51");
+    expect(dashboardMetricValue("Graph nodes")).toBe("5");
+
+    await act(async () => {
+      resolveRefreshDocuments(response(overviewDocuments().slice(0, 2)));
+      resolveRefreshGraph(response(overviewGraph(3)));
+    });
+    await waitFor(() => {
+      expect(dashboardMetricValue("Documents")).toBe("2");
+      expect(dashboardMetricValue("Indexed chunks")).toBe("25");
+      expect(dashboardMetricValue("Graph nodes")).toBe("3");
+    });
+
+    await act(async () => {
+      resolveRefreshHealth(response({ status: "ok", auth_required: true, processing_ready: true }));
+    });
+    expect(dashboardMetricValue("Documents")).toBe("2");
+    expect(dashboardMetricValue("Indexed chunks")).toBe("25");
+    expect(dashboardMetricValue("Graph nodes")).toBe("3");
+  });
+
+  it("shows zero domain counts for empty documents and graph while keeping evaluation unrun", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) {
+        return response({ message: "Run an evaluation dataset to calculate metrics." });
+      }
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
+    expect(dashboardMetricValue("Documents")).toBe("0");
+    expect(dashboardMetricValue("Indexed chunks")).toBe("0");
+    expect(dashboardMetricValue("Graph nodes")).toBe("0");
+    expect(dashboardMetricValue("Evaluation examples")).toBe("—");
+
+    fireEvent.click(screen.getByRole("button", { name: "Documents" }));
+    expect(await screen.findByText("No documents indexed yet.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Knowledge Graph" }));
+    expect(await screen.findByText("Upload and process documents to build the graph.")).toBeTruthy();
   });
 
   it("loads an authenticated PDF preview and exposes the original download", async () => {
