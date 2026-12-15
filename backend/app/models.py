@@ -212,6 +212,34 @@ class EvaluationRequest(BaseModel):
         return value
 
 
+class GoldenDatasetCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=120)
+
+
+class GoldenDatasetUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=120)
+
+
+class GoldenDatasetVersionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    version: str = Field(min_length=1, max_length=120)
+    schema_version: int = Field(strict=True, ge=1, le=1)
+    chunk_ids: list[str] = Field(default_factory=list, max_length=500)
+    examples: list[EvaluationExample] = Field(min_length=1, max_length=100)
+
+    @field_validator("chunk_ids")
+    @classmethod
+    def reject_duplicate_chunk_ids(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("Chunk IDs must be unique within a dataset version.")
+        return value
+
+
 class WorkflowRequest(BaseModel):
     question: str = Field(min_length=2, max_length=4000)
     top_k: int = Field(default=5, ge=1, le=20)
@@ -234,6 +262,31 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str = Field(min_length=3, max_length=320)
     password: str = Field(min_length=1, max_length=256)
+
+
+class UserPreferences(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    default_answer_mode: Literal["auto", "documents", "general"] = "auto"
+    default_top_k: int = Field(default=5, ge=1, le=20)
+    default_min_score: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
+class UserSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str | None = Field(default=None, min_length=3, max_length=320)
+    preferences: UserPreferences | None = None
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", normalized):
+            raise ValueError("A valid email address is required.")
+        return normalized
 
 
 class HumanEvaluationRequest(BaseModel):

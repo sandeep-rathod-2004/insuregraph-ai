@@ -20,6 +20,12 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(256))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    preferences: Mapped[dict] = mapped_column(
+        JSON,
+        default=dict,
+        server_default=sql_text("'{}'"),
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     documents: Mapped[list["Document"]] = relationship(back_populates="owner")
 
@@ -142,6 +148,11 @@ class GoldenExample(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     owner_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    dataset_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("golden_dataset_versions.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     question: Mapped[str] = mapped_column(Text, nullable=False)
     expected_answer: Mapped[str] = mapped_column(Text, default="", nullable=False)
     expected_keywords: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
@@ -156,6 +167,106 @@ class GoldenExample(Base):
     top_k: Mapped[int] = mapped_column(Integer, default=5, server_default=sql_text("5"), nullable=False)
     min_score: Mapped[float] = mapped_column(Float, default=0.0, server_default=sql_text("0.0"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    dataset_version_ref: Mapped["GoldenDatasetVersion | None"] = relationship(
+        back_populates="examples",
+        foreign_keys="GoldenExample.dataset_version_id",
+    )
+
+
+class GoldenDataset(Base):
+    __tablename__ = "golden_datasets"
+    __table_args__ = (
+        UniqueConstraint("scope_key", "name"),
+        Index("ix_golden_datasets_owner", "owner_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    owner_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    scope_key: Mapped[str] = mapped_column(String(36), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    legacy: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+    versions: Mapped[list["GoldenDatasetVersion"]] = relationship(
+        back_populates="dataset",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class GoldenDatasetVersion(Base):
+    __tablename__ = "golden_dataset_versions"
+    __table_args__ = (
+        UniqueConstraint("dataset_id", "version"),
+        Index("ix_golden_dataset_versions_dataset", "dataset_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    dataset_id: Mapped[str] = mapped_column(
+        ForeignKey("golden_datasets.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    version: Mapped[str] = mapped_column(String(120), nullable=False)
+    schema_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="draft", nullable=False)
+    corpus_mode: Mapped[str] = mapped_column(String(24), default="explicit", nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+    dataset: Mapped[GoldenDataset] = relationship(back_populates="versions")
+    examples: Mapped[list[GoldenExample]] = relationship(
+        back_populates="dataset_version_ref",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    chunks: Mapped[list["GoldenDatasetChunk"]] = relationship(
+        back_populates="dataset_version",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class GoldenDatasetChunk(Base):
+    __tablename__ = "golden_dataset_chunks"
+    __table_args__ = (
+        Index("ix_golden_dataset_chunks_version", "dataset_version_id"),
+        Index("ix_golden_dataset_chunks_owner", "owner_id"),
+    )
+
+    dataset_version_id: Mapped[str] = mapped_column(
+        ForeignKey("golden_dataset_versions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    chunk_id: Mapped[str] = mapped_column(
+        ForeignKey("document_chunks.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    owner_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    dataset_version: Mapped[GoldenDatasetVersion] = relationship(back_populates="chunks")
 
 
 class EvaluationRun(Base):
@@ -166,6 +277,15 @@ class EvaluationRun(Base):
     metrics: Mapped[dict] = mapped_column(JSON, nullable=False)
     results: Mapped[list] = mapped_column(JSON, nullable=False)
     methodology: Mapped[str] = mapped_column(Text, default="token_set_overlap", nullable=False)
+    dataset_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    dataset_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    dataset_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dataset_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("golden_dataset_versions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 

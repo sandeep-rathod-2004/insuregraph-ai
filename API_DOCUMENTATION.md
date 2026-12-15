@@ -92,13 +92,39 @@ validation. When flat requests omit `chunks`, relevance references are
 checked against the current owner's stored chunks.
 - `POST /api/evaluation/run-golden` to evaluate saved examples.
 - `GET /api/evaluation/golden`, `POST /api/evaluation/golden`, `DELETE /api/evaluation/golden/{id}`
+- `POST /api/evaluation/datasets` creates a first-class dataset.
+- `GET /api/evaluation/datasets` lists owner-scoped datasets.
+- `GET /api/evaluation/datasets/{dataset_id}` reads a dataset and its versions.
+- `PATCH /api/evaluation/datasets/{dataset_id}` renames a dataset.
+- `DELETE /api/evaluation/datasets/{dataset_id}` deletes a dataset and its versions.
+- `POST /api/evaluation/datasets/{dataset_id}/versions` creates a draft version
+  from owner-scoped `chunk_ids` and shared `EvaluationExample` objects.
+- `GET /api/evaluation/datasets/{dataset_id}/versions` lists versions.
+- `GET /api/evaluation/datasets/{dataset_id}/versions/{version}` reads one version.
+- `POST /api/evaluation/datasets/{dataset_id}/versions/{version}/publish`
+  protects a version from example changes.
+- `DELETE /api/evaluation/datasets/{dataset_id}/versions/{version}` deletes a
+  draft version only.
+- `POST /api/evaluation/datasets/{dataset_id}/versions/{version}/examples`
+  creates an example in a draft version.
+- `PATCH /api/evaluation/datasets/{dataset_id}/versions/{version}/examples/{id}`
+  replaces an example in a draft version.
+- `DELETE /api/evaluation/datasets/{dataset_id}/versions/{version}/examples/{id}`
+  deletes an example from a draft version.
+- `POST /api/evaluation/datasets/{dataset_id}/versions/{version}/run` evaluates
+  only the selected version and its associated corpus.
 - `GET /api/evaluation/metrics`, `GET /api/evaluation/history`
 - `POST /api/evaluation/human` and `GET /api/evaluation/human`
 - `POST /api/evaluation/judge` returns an advisory judge result or an explicit unavailable status.
+- `GET /api/settings` returns the authenticated account email and validated
+  chat preferences.
+- `PATCH /api/settings` updates the account email and preferences.
+- `GET /api/workflow/history` returns the newest 50 owner-scoped workflow runs.
 
 Provider-backed answer generation, structured extraction, and judging are
 disabled by default for evaluation API requests. To opt in for a single
-`POST /api/evaluation/run`, `POST /api/evaluation/run-golden`, or
+`POST /api/evaluation/run`, `POST /api/evaluation/run-golden`,
+`POST /api/evaluation/datasets/{dataset_id}/versions/{version}/run`, or
 `POST /api/evaluation/judge` request, send
 `X-Evaluation-Provider-Opt-In: true`. The header accepts only `true` or `false`;
 omitting it is equivalent to `false`. With no opt-in, runs use local processing

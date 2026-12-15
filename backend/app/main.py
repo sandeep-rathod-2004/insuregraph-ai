@@ -31,7 +31,8 @@ from .config import (
 from .database import SessionLocal, get_db, initialize_database
 from .db_models import (
     ChatConversation, ChatMessage, Document, DocumentChunk, DocumentDeletion, EvaluationRun,
-    GoldenExample, GraphNode, HumanEvaluation, ProcessingJob, User, WorkflowRun,
+    GoldenDataset, GoldenDatasetChunk, GoldenDatasetVersion, GoldenExample, GraphNode,
+    HumanEvaluation, ProcessingJob, User, WorkflowRun,
     utc_now,
 )
 from .deletion_jobs import (
@@ -53,9 +54,12 @@ from .llm import (
     judge_answer,
 )
 from .models import (
-    ChatConversationCreate, ChatConversationRename, ChatRequest, EvaluationRequest,
+    ChatConversationCreate, ChatConversationRename, ChatRequest, EvaluationExample,
+    EvaluationRequest,
+    GoldenDatasetCreate, GoldenDatasetUpdate, GoldenDatasetVersionCreate,
     GoldenExampleInput, GraphQuery, HumanEvaluationRequest, LoginRequest,
-    RegisterRequest, VersionedGoldenDataset, WorkflowRequest,
+    RegisterRequest, UserPreferences, UserSettingsUpdate, VersionedGoldenDataset,
+    WorkflowRequest,
 )
 from .providers import ProviderError, provider
 from .processing_jobs import (
@@ -347,6 +351,156 @@ def _owner_filter(statement, user: User | None):
     return statement
 
 
+def _golden_owner_scope(user: User | None) -> tuple[str | None, str]:
+    owner_id = user.id if user else None
+    return owner_id, owner_id or "public"
+
+
+def _settings_for_user(user: User) -> dict:
+    return {
+        "email": user.email,
+        "preferences": UserPreferences.model_validate(user.preferences or {}).model_dump(),
+    }
+
+
+def _golden_dataset_for_owner(
+    db: Session,
+    dataset_id: str,
+    user: User | None,
+) -> GoldenDataset | None:
+    _owner_id, scope_key = _golden_owner_scope(user)
+    return db.scalar(
+        select(GoldenDataset).where(
+            GoldenDataset.id == dataset_id,
+            GoldenDataset.scope_key == scope_key,
+        )
+    )
+
+
+def _golden_version_for_owner(
+    db: Session,
+    dataset_id: str,
+    version: str,
+    user: User | None,
+) -> GoldenDatasetVersion | None:
+    _owner_id, scope_key = _golden_owner_scope(user)
+    return db.scalar(
+        select(GoldenDatasetVersion)
+        .join(GoldenDataset, GoldenDataset.id == GoldenDatasetVersion.dataset_id)
+        .where(
+            GoldenDatasetVersion.dataset_id == dataset_id,
+            GoldenDatasetVersion.version == version,
+            GoldenDataset.scope_key == scope_key,
+        )
+    )
+
+
+def _golden_examples_for_version(
+    db: Session,
+    version_id: str,
+) -> list[GoldenExample]:
+    return list(db.scalars(
+        select(GoldenExample)
+        .where(GoldenExample.dataset_version_id == version_id)
+        .order_by(
+            GoldenExample.position,
+            GoldenExample.created_at,
+            GoldenExample.id,
+        )
+    ).all())
+
+
+def _golden_version_chunks(
+    db: Session,
+    version: GoldenDatasetVersion,
+    owner_id: str | None,
+) -> list[dict]:
+    if version.corpus_mode == "owner":
+        return chunks_for_owner(db, owner_id)
+    statement = (
+        select(DocumentChunk, Document.filename)
+        .join(Document, Document.id == DocumentChunk.document_id)
+        .join(
+            GoldenDatasetChunk,
+            GoldenDatasetChunk.chunk_id == DocumentChunk.id,
+        )
+        .where(
+            GoldenDatasetChunk.dataset_version_id == version.id,
+            DocumentChunk.owner_id == owner_id,
+        )
+        .order_by(DocumentChunk.chunk_index, DocumentChunk.id)
+    )
+    return [
+        {
+            "id": chunk.id,
+            "document_id": chunk.document_id,
+            "filename": filename,
+            "chunk_index": chunk.chunk_index,
+            "text": chunk.text,
+        }
+        for chunk, filename in db.execute(statement).all()
+    ]
+
+
+def _golden_example_to_dict(item: GoldenExample) -> dict:
+    return {
+        "id": item.id,
+        "question": item.question,
+        "expected_answer": item.expected_answer,
+        "expected_keywords": item.expected_keywords,
+        "expected_entities": item.expected_entities,
+        "expected_extracted_entities": item.expected_extracted_entities,
+        "expected_relationships": item.expected_relationships,
+        "relevant_document_ids": item.relevant_document_ids,
+        "relevant_chunk_ids": item.relevant_chunk_ids,
+        "extraction_text": item.extraction_text,
+        "evaluate_extraction": item.evaluate_extraction,
+        "dataset_version": item.dataset_version,
+        "top_k": item.top_k,
+        "min_score": item.min_score,
+        "position": item.position,
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+    }
+
+
+def _golden_example_input(item: GoldenExample) -> EvaluationExample:
+    values = _golden_example_to_dict(item)
+    return EvaluationExample.model_validate({
+        key: values[key]
+        for key in EvaluationExample.model_fields
+    })
+
+
+def _golden_dataset_to_dict(dataset: GoldenDataset) -> dict:
+    return {
+        "id": dataset.id,
+        "name": dataset.name,
+        "legacy": dataset.legacy,
+        "created_at": dataset.created_at,
+        "updated_at": dataset.updated_at,
+    }
+
+
+def _golden_version_to_dict(
+    version: GoldenDatasetVersion,
+    examples: list[GoldenExample],
+    chunks: list[dict],
+) -> dict:
+    return {
+        "dataset_id": version.dataset_id,
+        "version": version.version,
+        "schema_version": version.schema_version,
+        "status": version.status,
+        "corpus_mode": version.corpus_mode,
+        "published_at": version.published_at,
+        "created_at": version.created_at,
+        "updated_at": version.updated_at,
+        "chunks": chunks,
+        "examples": [_golden_example_to_dict(item) for item in examples],
+    }
+
+
 def _chat_conversation_filter(statement, user: User | None):
     if not AUTH_ENABLED:
         return statement
@@ -518,6 +672,36 @@ def health(db: Session = Depends(get_db)):
 @app.get("/api/llm/status")
 def llm_status(_user: User | None = Depends(current_user)):
     return {**provider.status(), "auth_required": AUTH_ENABLED}
+
+
+@app.get("/api/settings")
+def get_user_settings(user: User | None = Depends(current_user)):
+    if user is None:
+        raise HTTPException(status_code=401, detail="A valid bearer token is required.")
+    return _settings_for_user(user)
+
+
+@app.patch("/api/settings")
+def update_user_settings(
+    payload: UserSettingsUpdate,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    if user is None:
+        raise HTTPException(status_code=401, detail="A valid bearer token is required.")
+    if payload.email is not None:
+        user.email = payload.email
+    if payload.preferences is not None:
+        user.preferences = payload.preferences.model_dump()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists.",
+        ) from exc
+    return _settings_for_user(user)
 
 
 @app.post("/api/llm/validate")
@@ -1197,6 +1381,113 @@ def graph_query(req: GraphQuery, user: User | None = Depends(current_user), db: 
     return traverse(req.entity, req.depth, req.algorithm, graph=scoped_graph)
 
 
+def _golden_example_row(
+    payload: EvaluationExample,
+    owner_id: str | None,
+    dataset_version_id: str,
+    dataset_version: str,
+    position: int,
+) -> GoldenExample:
+    return GoldenExample(
+        id=str(uuid4()),
+        owner_id=owner_id,
+        dataset_version_id=dataset_version_id,
+        question=payload.question,
+        expected_answer=payload.expected_answer,
+        expected_keywords=payload.expected_keywords,
+        expected_entities=payload.expected_entities,
+        expected_extracted_entities=[
+            entity.model_dump() for entity in payload.expected_extracted_entities
+        ],
+        expected_relationships=[
+            relationship.model_dump() for relationship in payload.expected_relationships
+        ],
+        relevant_document_ids=payload.relevant_document_ids,
+        relevant_chunk_ids=payload.relevant_chunk_ids,
+        extraction_text=payload.extraction_text,
+        evaluate_extraction=payload.evaluate_extraction,
+        dataset_version=dataset_version,
+        top_k=payload.top_k,
+        min_score=payload.min_score,
+        position=position,
+    )
+
+
+def _set_golden_example(
+    item: GoldenExample,
+    payload: EvaluationExample,
+    dataset_version: str,
+) -> None:
+    item.question = payload.question
+    item.expected_answer = payload.expected_answer
+    item.expected_keywords = payload.expected_keywords
+    item.expected_entities = payload.expected_entities
+    item.expected_extracted_entities = [
+        entity.model_dump() for entity in payload.expected_extracted_entities
+    ]
+    item.expected_relationships = [
+        relationship.model_dump() for relationship in payload.expected_relationships
+    ]
+    item.relevant_document_ids = payload.relevant_document_ids
+    item.relevant_chunk_ids = payload.relevant_chunk_ids
+    item.extraction_text = payload.extraction_text
+    item.evaluate_extraction = payload.evaluate_extraction
+    item.dataset_version = dataset_version
+    item.top_k = payload.top_k
+    item.min_score = payload.min_score
+    item.updated_at = utc_now()
+
+
+def _load_golden_version_chunks(
+    db: Session,
+    user: User | None,
+    chunk_ids: list[str],
+) -> list[dict]:
+    owner_id, _scope_key = _golden_owner_scope(user)
+    chunks_by_id = {
+        chunk["id"]: chunk
+        for chunk in chunks_for_owner(db, owner_id)
+    }
+    missing = [chunk_id for chunk_id in chunk_ids if chunk_id not in chunks_by_id]
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_dataset",
+                "message": "Chunk IDs must belong to the authenticated user's corpus.",
+                "missing_chunk_ids": missing,
+            },
+        )
+    return [chunks_by_id[chunk_id] for chunk_id in chunk_ids]
+
+
+def _normalize_golden_version(
+    dataset_id: str,
+    version: str,
+    schema_version: int,
+    chunks: list[dict],
+    examples: list[EvaluationExample],
+) -> VersionedGoldenDataset:
+    return VersionedGoldenDataset(
+        dataset_id=dataset_id,
+        version=version,
+        schema_version=schema_version,
+        chunks=chunks,
+        examples=[item.model_dump() for item in examples],
+    )
+
+
+def _golden_validation_error(exc: ValidationError) -> HTTPException:
+    errors = [
+        {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
+        for error in exc.errors()
+    ]
+    return HTTPException(
+        status_code=422,
+        detail={"code": "invalid_dataset", "errors": errors},
+    )
+
+
 def _evaluation_provider_opt_in(
     value: Literal["true", "false"] = Header(
         default="false",
@@ -1204,6 +1495,458 @@ def _evaluation_provider_opt_in(
     ),
 ) -> bool:
     return value == "true"
+
+
+@app.post("/api/evaluation/datasets", status_code=201)
+def create_golden_dataset(
+    payload: GoldenDatasetCreate,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    owner_id, scope_key = _golden_owner_scope(user)
+    dataset = GoldenDataset(
+        id=str(uuid4()),
+        owner_id=owner_id,
+        scope_key=scope_key,
+        name=payload.name,
+        legacy=False,
+    )
+    db.add(dataset)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="A dataset with this name already exists.",
+        ) from exc
+    return _golden_dataset_to_dict(dataset)
+
+
+@app.get("/api/evaluation/datasets")
+def list_golden_datasets(
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    _owner_id, scope_key = _golden_owner_scope(user)
+    datasets = list(db.scalars(
+        select(GoldenDataset)
+        .where(GoldenDataset.scope_key == scope_key)
+        .order_by(GoldenDataset.name, GoldenDataset.id)
+    ).all())
+    return [
+        _golden_dataset_to_dict(dataset)
+        | {"version_count": len(dataset.versions)}
+        for dataset in datasets
+    ]
+
+
+@app.get("/api/evaluation/datasets/{dataset_id}")
+def get_golden_dataset(
+    dataset_id: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset = _golden_dataset_for_owner(db, dataset_id, user)
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="Golden dataset not found.")
+    versions = sorted(dataset.versions, key=lambda item: (item.version, item.id))
+    return _golden_dataset_to_dict(dataset) | {
+        "versions": [
+            {
+                "version": version.version,
+                "schema_version": version.schema_version,
+                "status": version.status,
+                "corpus_mode": version.corpus_mode,
+                "published_at": version.published_at,
+                "created_at": version.created_at,
+                "updated_at": version.updated_at,
+                "example_count": db.scalar(
+                    select(func.count(GoldenExample.id)).where(
+                        GoldenExample.dataset_version_id == version.id
+                    )
+                ),
+                "chunk_count": db.scalar(
+                    select(func.count(GoldenDatasetChunk.chunk_id)).where(
+                        GoldenDatasetChunk.dataset_version_id == version.id
+                    )
+                ),
+            }
+            for version in versions
+        ]
+    }
+
+
+@app.patch("/api/evaluation/datasets/{dataset_id}")
+def update_golden_dataset(
+    dataset_id: str,
+    payload: GoldenDatasetUpdate,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset = _golden_dataset_for_owner(db, dataset_id, user)
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="Golden dataset not found.")
+    dataset.name = payload.name
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="A dataset with this name already exists.",
+        ) from exc
+    return _golden_dataset_to_dict(dataset)
+
+
+@app.delete("/api/evaluation/datasets/{dataset_id}")
+def delete_golden_dataset(
+    dataset_id: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset = _golden_dataset_for_owner(db, dataset_id, user)
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="Golden dataset not found.")
+    db.delete(dataset)
+    db.commit()
+    return {"deleted": dataset_id}
+
+
+@app.post("/api/evaluation/datasets/{dataset_id}/versions", status_code=201)
+def create_golden_dataset_version(
+    dataset_id: str,
+    payload: GoldenDatasetVersionCreate,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset = _golden_dataset_for_owner(db, dataset_id, user)
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="Golden dataset not found.")
+    if db.scalar(
+        select(GoldenDatasetVersion).where(
+            GoldenDatasetVersion.dataset_id == dataset_id,
+            GoldenDatasetVersion.version == payload.version,
+        )
+    ) is not None:
+        raise HTTPException(status_code=409, detail="Dataset version already exists.")
+
+    owner_id, _scope_key = _golden_owner_scope(user)
+    chunks = _load_golden_version_chunks(db, user, payload.chunk_ids)
+    try:
+        normalized = _normalize_golden_version(
+            dataset_id,
+            payload.version,
+            payload.schema_version,
+            chunks,
+            payload.examples,
+        )
+    except ValidationError as exc:
+        raise _golden_validation_error(exc) from exc
+
+    version = GoldenDatasetVersion(
+        id=str(uuid4()),
+        dataset_id=dataset_id,
+        version=payload.version,
+        schema_version=payload.schema_version,
+        status="draft",
+        corpus_mode="explicit",
+    )
+    try:
+        db.add(version)
+        db.flush()
+        db.add_all([
+            GoldenDatasetChunk(
+                dataset_version_id=version.id,
+                chunk_id=chunk.id,
+                owner_id=owner_id,
+            )
+            for chunk in normalized.chunks
+        ])
+        rows = [
+            _golden_example_row(
+                item,
+                owner_id,
+                version.id,
+                payload.version,
+                position,
+            )
+            for position, item in enumerate(normalized.examples)
+        ]
+        db.add_all(rows)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Dataset version already exists.",
+        ) from exc
+    return _golden_version_to_dict(
+        version,
+        rows,
+        [item.model_dump() for item in normalized.chunks],
+    )
+
+
+@app.get("/api/evaluation/datasets/{dataset_id}/versions")
+def list_golden_dataset_versions(
+    dataset_id: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset = _golden_dataset_for_owner(db, dataset_id, user)
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="Golden dataset not found.")
+    versions = list(db.scalars(
+        select(GoldenDatasetVersion)
+        .where(GoldenDatasetVersion.dataset_id == dataset_id)
+        .order_by(GoldenDatasetVersion.version)
+    ).all())
+    return [
+        {
+            "version": version.version,
+            "schema_version": version.schema_version,
+            "status": version.status,
+            "corpus_mode": version.corpus_mode,
+            "published_at": version.published_at,
+            "created_at": version.created_at,
+            "updated_at": version.updated_at,
+            "example_count": db.scalar(
+                select(func.count(GoldenExample.id)).where(
+                    GoldenExample.dataset_version_id == version.id
+                )
+            ),
+            "chunk_count": db.scalar(
+                select(func.count(GoldenDatasetChunk.chunk_id)).where(
+                    GoldenDatasetChunk.dataset_version_id == version.id
+                )
+            ),
+        }
+        for version in versions
+    ]
+
+
+@app.get("/api/evaluation/datasets/{dataset_id}/versions/{version}")
+def get_golden_dataset_version(
+    dataset_id: str,
+    version: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset_version = _golden_version_for_owner(db, dataset_id, version, user)
+    if dataset_version is None:
+        raise HTTPException(status_code=404, detail="Golden dataset version not found.")
+    owner_id, _scope_key = _golden_owner_scope(user)
+    return _golden_version_to_dict(
+        dataset_version,
+        _golden_examples_for_version(db, dataset_version.id),
+        _golden_version_chunks(db, dataset_version, owner_id),
+    )
+
+
+@app.post("/api/evaluation/datasets/{dataset_id}/versions/{version}/publish")
+def publish_golden_dataset_version(
+    dataset_id: str,
+    version: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset_version = _golden_version_for_owner(db, dataset_id, version, user)
+    if dataset_version is None:
+        raise HTTPException(status_code=404, detail="Golden dataset version not found.")
+    if dataset_version.status == "draft":
+        dataset_version.status = "published"
+        dataset_version.published_at = utc_now()
+        db.commit()
+    return _golden_version_to_dict(
+        dataset_version,
+        _golden_examples_for_version(db, dataset_version.id),
+        _golden_version_chunks(db, dataset_version, user.id if user else None),
+    )
+
+
+@app.delete("/api/evaluation/datasets/{dataset_id}/versions/{version}")
+def delete_golden_dataset_version(
+    dataset_id: str,
+    version: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset_version = _golden_version_for_owner(db, dataset_id, version, user)
+    if dataset_version is None:
+        raise HTTPException(status_code=404, detail="Golden dataset version not found.")
+    if dataset_version.status == "published":
+        raise HTTPException(
+            status_code=409,
+            detail="Published dataset versions cannot be deleted.",
+        )
+    db.delete(dataset_version)
+    db.commit()
+    return {"deleted": version}
+
+
+@app.post(
+    "/api/evaluation/datasets/{dataset_id}/versions/{version}/examples",
+    status_code=201,
+)
+def create_golden_dataset_example(
+    dataset_id: str,
+    version: str,
+    payload: EvaluationExample,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset_version = _golden_version_for_owner(db, dataset_id, version, user)
+    if dataset_version is None:
+        raise HTTPException(status_code=404, detail="Golden dataset version not found.")
+    if dataset_version.status == "published":
+        raise HTTPException(status_code=409, detail="Published dataset versions are immutable.")
+    owner_id, _scope_key = _golden_owner_scope(user)
+    chunks = _golden_version_chunks(db, dataset_version, owner_id)
+    examples = _golden_examples_for_version(db, dataset_version.id)
+    candidate_examples = [_golden_example_input(item) for item in examples] + [payload]
+    try:
+        _normalize_golden_version(
+            dataset_id,
+            version,
+            dataset_version.schema_version,
+            chunks,
+            candidate_examples,
+        )
+    except ValidationError as exc:
+        raise _golden_validation_error(exc) from exc
+    position = max((item.position for item in examples), default=-1) + 1
+    row = _golden_example_row(
+        payload,
+        owner_id,
+        dataset_version.id,
+        version,
+        position,
+    )
+    db.add(row)
+    db.commit()
+    return _golden_example_to_dict(row)
+
+
+@app.patch(
+    "/api/evaluation/datasets/{dataset_id}/versions/{version}/examples/{example_id}"
+)
+def update_golden_dataset_example(
+    dataset_id: str,
+    version: str,
+    example_id: str,
+    payload: EvaluationExample,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset_version = _golden_version_for_owner(db, dataset_id, version, user)
+    if dataset_version is None:
+        raise HTTPException(status_code=404, detail="Golden dataset version not found.")
+    if dataset_version.status == "published":
+        raise HTTPException(status_code=409, detail="Published dataset versions are immutable.")
+    item = db.scalar(
+        select(GoldenExample).where(
+            GoldenExample.id == example_id,
+            GoldenExample.dataset_version_id == dataset_version.id,
+        )
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Golden example not found.")
+    owner_id, _scope_key = _golden_owner_scope(user)
+    chunks = _golden_version_chunks(db, dataset_version, owner_id)
+    examples = _golden_examples_for_version(db, dataset_version.id)
+    candidate_examples = [
+        payload if existing.id == example_id else _golden_example_input(existing)
+        for existing in examples
+    ]
+    try:
+        _normalize_golden_version(
+            dataset_id,
+            version,
+            dataset_version.schema_version,
+            chunks,
+            candidate_examples,
+        )
+    except ValidationError as exc:
+        raise _golden_validation_error(exc) from exc
+    _set_golden_example(item, payload, version)
+    db.commit()
+    return _golden_example_to_dict(item)
+
+
+@app.delete(
+    "/api/evaluation/datasets/{dataset_id}/versions/{version}/examples/{example_id}"
+)
+def delete_golden_dataset_example(
+    dataset_id: str,
+    version: str,
+    example_id: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    dataset_version = _golden_version_for_owner(db, dataset_id, version, user)
+    if dataset_version is None:
+        raise HTTPException(status_code=404, detail="Golden dataset version not found.")
+    if dataset_version.status == "published":
+        raise HTTPException(status_code=409, detail="Published dataset versions are immutable.")
+    item = db.scalar(
+        select(GoldenExample).where(
+            GoldenExample.id == example_id,
+            GoldenExample.dataset_version_id == dataset_version.id,
+        )
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Golden example not found.")
+    db.delete(item)
+    db.commit()
+    return {"deleted": example_id}
+
+
+@app.post(
+    "/api/evaluation/datasets/{dataset_id}/versions/{version}/run"
+)
+def run_golden_dataset_version(
+    dataset_id: str,
+    version: str,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+    provider_opt_in: bool = Depends(_evaluation_provider_opt_in),
+):
+    from .evaluation import run_evaluation
+
+    dataset = _golden_dataset_for_owner(db, dataset_id, user)
+    dataset_version = _golden_version_for_owner(db, dataset_id, version, user)
+    if dataset is None or dataset_version is None:
+        raise HTTPException(status_code=404, detail="Golden dataset version not found.")
+    owner_id, _scope_key = _golden_owner_scope(user)
+    chunks = _golden_version_chunks(db, dataset_version, owner_id)
+    examples = _golden_examples_for_version(db, dataset_version.id)
+    try:
+        normalized = _normalize_golden_version(
+            dataset_id,
+            version,
+            dataset_version.schema_version,
+            chunks,
+            [
+                _golden_example_input(item)
+                for item in examples
+            ],
+        )
+    except ValidationError as exc:
+        raise _golden_validation_error(exc) from exc
+    return _run_and_store_evaluation(
+        [item.model_dump() for item in normalized.examples],
+        user,
+        db,
+        run_evaluation,
+        dataset_version=f"{dataset_id}@{version}",
+        dataset_chunks=chunks,
+        use_provider=provider_opt_in,
+        dataset_id=dataset_id,
+        dataset_name=dataset.name,
+        schema_version=dataset_version.schema_version,
+        dataset_version_id=dataset_version.id,
+    )
 
 
 @app.post("/api/evaluation/run")
@@ -1251,6 +1994,8 @@ def evaluation(
             dataset_version=result_dataset_version,
             dataset_chunks=run_chunks,
             use_provider=provider_opt_in,
+            dataset_id=dataset_id,
+            schema_version=1,
         )
     except ValidationError as exc:
         errors = [
@@ -1273,6 +2018,10 @@ def _run_and_store_evaluation(
     dataset_version: str,
     dataset_chunks: list[dict] | None = None,
     use_provider: bool = False,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+    schema_version: int | None = None,
+    dataset_version_id: str | None = None,
 ):
     all_chunks = (
         dataset_chunks
@@ -1290,6 +2039,11 @@ def _run_and_store_evaluation(
         id=str(uuid4()), owner_id=user.id if user else None,
         metrics=result["metrics"], results=result["results"],
         methodology=result["metrics"].get("methodology", "token_set_overlap"),
+        dataset_id=dataset_id,
+        dataset_name=dataset_name,
+        dataset_version=dataset_version,
+        schema_version=schema_version,
+        dataset_version_id=dataset_version_id,
     )
     db.add(record)
     db.commit()
@@ -1370,13 +2124,90 @@ def metrics(user: User | None = Depends(current_user), db: Session = Depends(get
     return latest.metrics if latest else {"message": "Run an evaluation dataset to calculate metrics."}
 
 
+@app.get("/api/dashboard/activity")
+def dashboard_activity(
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    owner_id = user.id if user else None
+    activity: list[dict] = []
+
+    document_statement = select(Document).order_by(Document.created_at.desc()).limit(10)
+    if AUTH_ENABLED:
+        document_statement = document_statement.where(Document.owner_id == owner_id)
+    for item in db.scalars(document_statement).all():
+        activity.append({
+            "id": item.id,
+            "type": "document",
+            "title": item.filename,
+            "status": item.status,
+            "created_at": item.created_at,
+        })
+
+    message_statement = select(ChatMessage).order_by(ChatMessage.created_at.desc()).limit(10)
+    if AUTH_ENABLED:
+        message_statement = message_statement.where(ChatMessage.owner_id == owner_id)
+    for item in db.scalars(message_statement).all():
+        activity.append({
+            "id": item.id,
+            "type": "chat",
+            "title": item.question,
+            "status": item.generation_mode,
+            "created_at": item.created_at,
+        })
+
+    evaluation_statement = select(EvaluationRun).order_by(
+        EvaluationRun.created_at.desc()
+    ).limit(10)
+    if AUTH_ENABLED:
+        evaluation_statement = evaluation_statement.where(EvaluationRun.owner_id == owner_id)
+    for item in db.scalars(evaluation_statement).all():
+        activity.append({
+            "id": item.id,
+            "type": "evaluation",
+            "title": item.dataset_name or item.dataset_version or item.methodology,
+            "status": "COMPLETED",
+            "created_at": item.created_at,
+        })
+
+    workflow_statement = select(WorkflowRun).order_by(
+        WorkflowRun.created_at.desc()
+    ).limit(10)
+    if AUTH_ENABLED:
+        workflow_statement = workflow_statement.where(WorkflowRun.owner_id == owner_id)
+    for item in db.scalars(workflow_statement).all():
+        activity.append({
+            "id": item.id,
+            "type": "workflow",
+            "title": item.question,
+            "status": item.status,
+            "created_at": item.created_at,
+        })
+
+    activity.sort(
+        key=lambda item: (item["created_at"], item["id"]),
+        reverse=True,
+    )
+    return activity[:10]
+
+
 @app.get("/api/evaluation/history")
 def evaluation_history(user: User | None = Depends(current_user), db: Session = Depends(get_db)):
     statement = select(EvaluationRun).order_by(EvaluationRun.created_at.desc()).limit(50)
     if AUTH_ENABLED:
         statement = statement.where(EvaluationRun.owner_id == (user.id if user else None))
     return [
-        {"id": item.id, "metrics": item.metrics, "methodology": item.methodology, "created_at": item.created_at}
+        {
+            "id": item.id,
+            "metrics": item.metrics,
+            "methodology": item.methodology,
+            "dataset_id": item.dataset_id,
+            "dataset_name": item.dataset_name,
+            "dataset_version": item.dataset_version,
+            "schema_version": item.schema_version,
+            "dataset_version_id": item.dataset_version_id,
+            "created_at": item.created_at,
+        }
         for item in db.scalars(statement).all()
     ]
 

@@ -14,6 +14,7 @@ const HEALTH_CHECK_TIMEOUT_MS = 8_000;
 const HEALTH_RETRY_DELAY_MS = 1_000;
 const HEALTH_RETRY_TIMEOUT_MS = 20_000;
 const HEALTH_CHECK_TIMEOUT_MESSAGE = "The backend health check timed out. Check your connection and retry.";
+const REFRESH_FEEDBACK_RESET_MS = 1_500;
 const AUTH_VERIFICATION_TIMEOUT_MS = 10_000;
 const ACCESS_TOKEN_KEY = "insuregraph.access_token";
 const SELECTED_CONVERSATION_KEY = "insuregraph.selected_conversation";
@@ -21,6 +22,67 @@ type AuthMode = "login" | "register";
 type AuthState = "checking" | "unauthenticated" | "authenticated";
 type ChatAnswerMode = "auto" | "documents" | "general";
 type ChatAnswerType = "document_grounded" | "general_ai" | "insufficient_context" | "legacy_unclassified";
+type UserPreferences = {
+  default_answer_mode: ChatAnswerMode;
+  default_top_k: number;
+  default_min_score: number;
+};
+type WorkflowHistoryRun = {
+  id: string;
+  question: string;
+  status: string;
+  trace: Array<{ stage: string; status: string }>;
+  result: unknown;
+  error?: string | null;
+  error_code?: string | null;
+  error_type?: string | null;
+  created_at: string;
+};
+type DashboardActivity = {
+  id: string;
+  type: "document" | "chat" | "evaluation" | "workflow";
+  title: string;
+  status: string;
+  created_at: string;
+};
+type RefreshFeedback = "idle" | "loading" | "success" | "error";
+type HealthCheckOutcome = "success" | "failure" | "cancelled";
+type RefreshTaskResult = {
+  feedback: RefreshFeedback;
+  error?: unknown;
+};
+const REFRESH_BUTTON_LABELS: Record<RefreshFeedback, string> = {
+  idle: "Refresh workspace",
+  loading: "Refreshing workspace",
+  success: "Workspace refresh successful",
+  error: "Workspace refresh failed",
+};
+const REFRESH_BUTTON_TOOLTIPS: Record<RefreshFeedback, string> = {
+  idle: "Refresh workspace health and data",
+  loading: "Refreshing workspace...",
+  success: "Workspace refreshed successfully",
+  error: "Workspace refresh failed",
+};
+
+export async function runWorkspaceRefreshTasks(
+  workspaceRefresh: () => Promise<void>,
+  healthCheck: () => Promise<HealthCheckOutcome>,
+): Promise<RefreshTaskResult> {
+  const [workspaceResult, healthResult] = await Promise.allSettled([
+    Promise.resolve().then(workspaceRefresh),
+    Promise.resolve().then(healthCheck),
+  ]);
+  if (workspaceResult.status === "rejected") {
+    return { feedback: "error", error: workspaceResult.reason };
+  }
+  if (healthResult.status === "rejected") {
+    return { feedback: "error", error: healthResult.reason };
+  }
+  if (healthResult.value === "cancelled") return { feedback: "idle" };
+  return {
+    feedback: healthResult.value === "success" ? "success" : "error",
+  };
+}
 const SECTION_PATHS = {
   Overview: "/",
   Documents: "/documents",
@@ -72,7 +134,57 @@ type EvaluationHistoryRun = {
   id: string;
   metrics: Record<string, unknown>;
   methodology: string;
+  dataset_id?: string | null;
+  dataset_name?: string | null;
+  dataset_version?: string | null;
+  schema_version?: number | null;
+  dataset_version_id?: string | null;
   created_at: string;
+};
+type GoldenDatasetSummary = {
+  id: string;
+  name: string;
+  legacy: boolean;
+  version_count?: number;
+  created_at: string;
+  updated_at: string;
+};
+type GoldenDatasetVersionSummary = {
+  version: string;
+  schema_version: number;
+  status: "draft" | "published";
+  corpus_mode: "explicit" | "owner";
+  published_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  example_count?: number;
+  chunk_count?: number;
+};
+type GoldenDatasetExample = {
+  id: string;
+  question: string;
+  expected_answer?: string;
+  expected_keywords?: string[];
+  expected_entities?: string[];
+  expected_extracted_entities?: Array<{ name: string; type: string }>;
+  expected_relationships?: Array<{ source: string; relation: string; target: string }>;
+  relevant_document_ids?: string[];
+  relevant_chunk_ids?: string[];
+  extraction_text?: string | null;
+  evaluate_extraction?: boolean;
+  dataset_version?: string;
+  top_k?: number;
+  min_score?: number;
+  position?: number;
+};
+type GoldenDatasetVersionDetail = {
+  dataset_id: string;
+  version: string;
+  schema_version: number;
+  status: "draft" | "published";
+  corpus_mode: "explicit" | "owner";
+  chunks: Array<{ id: string; document_id: string; filename: string; chunk_index: number; text: string }>;
+  examples: GoldenDatasetExample[];
 };
 type ChatConversation = {
   id: string;
@@ -185,6 +297,12 @@ function normalizeEvaluationHistory(value: unknown): EvaluationHistoryRun[] {
       id: run.id,
       metrics: run.metrics,
       methodology: run.methodology,
+      dataset_id: typeof run.dataset_id === "string" ? run.dataset_id : null,
+      dataset_name: typeof run.dataset_name === "string" ? run.dataset_name : null,
+      dataset_version: typeof run.dataset_version === "string" ? run.dataset_version : null,
+      schema_version: typeof run.schema_version === "number" ? run.schema_version : null,
+      dataset_version_id:
+        typeof run.dataset_version_id === "string" ? run.dataset_version_id : null,
       created_at: run.created_at
     };
   });
@@ -299,6 +417,7 @@ export default function App() {
   );
   const [health, setHealth] = useState<any>({ status: "checking" });
   const [healthError, setHealthError] = useState("");
+  const [refreshFeedback, setRefreshFeedback] = useState<RefreshFeedback>("idle");
   const healthRef = useRef<any>({ status: "checking" });
   const [authState, setAuthState] = useState<AuthState>(
     () => sessionStorage.getItem(ACCESS_TOKEN_KEY) ? "checking" : "unauthenticated"
@@ -307,9 +426,12 @@ export default function App() {
   const verifiedSessionEpoch = useRef<number | null>(null);
   const initializationRequest = useRef<{ epoch: number; promise: Promise<boolean> } | null>(null);
   const healthCheckSequence = useRef(0);
-  const healthCheckInFlight = useRef<Promise<void> | null>(null);
+  const healthCheckInFlight = useRef<Promise<HealthCheckOutcome> | null>(null);
   const healthAbortController = useRef<AbortController | null>(null);
   const healthRetryTimer = useRef<ReturnType<typeof window.setTimeout> | null>(null);
+  const refreshFeedbackTimer = useRef<ReturnType<typeof window.setTimeout> | null>(null);
+  const refreshInFlight = useRef(false);
+  const refreshSequence = useRef(0);
   const dashboardRequest = useRef<{ epoch: number; promise: Promise<void> } | null>(null);
   const initializationStarted = useRef(false);
   const selectedConversationIdRef = useRef<string | null>(
@@ -342,6 +464,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [chatBusy, setChatBusy] = useState(false);
   const [answerMode, setAnswerMode] = useState<ChatAnswerMode>("auto");
+  const [chatTopK, setChatTopK] = useState(5);
+  const [chatMinScore, setChatMinScore] = useState(0);
   const [mobileNav, setMobileNav] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
   const [question, setQuestion] = useState("");
@@ -362,12 +486,36 @@ export default function App() {
   const [evalData, setEvalData] = useState<any>(null);
   const [workflowData, setWorkflowData] = useState<any>(null);
   const [evaluationMetrics, setEvaluationMetrics] = useState<any>(null);
+  const [dashboardActivity, setDashboardActivity] = useState<DashboardActivity[]>([]);
+  const [dashboardActivityLoading, setDashboardActivityLoading] = useState(false);
+  const [dashboardActivityError, setDashboardActivityError] = useState("");
   const [evaluationHistory, setEvaluationHistory] = useState<EvaluationHistoryRun[]>([]);
   const [evaluationHistoryLoading, setEvaluationHistoryLoading] = useState(false);
   const [evaluationHistoryError, setEvaluationHistoryError] = useState("");
   const [providerOptIn, setProviderOptIn] = useState(false);
   const [goldenExamples, setGoldenExamples] = useState<any[]>([]);
+  const [goldenDatasets, setGoldenDatasets] = useState<GoldenDatasetSummary[]>([]);
+  const [selectedGoldenDatasetId, setSelectedGoldenDatasetId] = useState("");
+  const [goldenDatasetName, setGoldenDatasetName] = useState("");
+  const [goldenDatasetVersion, setGoldenDatasetVersion] = useState("1.0.0");
+  const [goldenDatasetDetail, setGoldenDatasetDetail] = useState<{
+    id: string;
+    name: string;
+    legacy: boolean;
+    versions: GoldenDatasetVersionSummary[];
+  } | null>(null);
+  const [selectedGoldenDatasetVersion, setSelectedGoldenDatasetVersion] = useState("");
+  const [goldenDatasetVersionDetail, setGoldenDatasetVersionDetail] =
+    useState<GoldenDatasetVersionDetail | null>(null);
+  const [editingGoldenExampleId, setEditingGoldenExampleId] = useState("");
   const [providerStatus, setProviderStatus] = useState<any>(null);
+  const [settingsEmail, setSettingsEmail] = useState("");
+  const [settingsPreferences, setSettingsPreferences] = useState<UserPreferences>({
+    default_answer_mode: "auto",
+    default_top_k: 5,
+    default_min_score: 0,
+  });
+  const [workflowHistory, setWorkflowHistory] = useState<WorkflowHistoryRun[]>([]);
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authMode, setAuthMode] = useState<AuthMode>("login");
@@ -485,6 +633,9 @@ export default function App() {
     setDocuments([]);
     setGraph({ nodes: [], edges: [] });
     setEvaluationMetrics(null);
+    setDashboardActivity([]);
+    setDashboardActivityLoading(false);
+    setDashboardActivityError("");
     evaluationHistorySequence.current += 1;
     setEvaluationHistory([]);
     setEvaluationHistoryLoading(false);
@@ -551,31 +702,62 @@ export default function App() {
     if (dashboardRequest.current?.epoch === epoch) return dashboardRequest.current.promise;
 
     const request = (async () => {
-      const [documentsResult, graphResult, metricsResult] = await Promise.allSettled([
-        api("/documents"),
-        api("/graph"),
-        api("/evaluation/metrics")
-      ]);
-      if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+      setDashboardActivityLoading(true);
+      setDashboardActivityError("");
+      try {
+        const [documentsResult, graphResult, metricsResult, activityResult] =
+          await Promise.allSettled([
+            api("/documents"),
+            api("/graph"),
+            api("/evaluation/metrics"),
+            api("/dashboard/activity"),
+          ]);
+        if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
 
-      if (documentsResult.status === "fulfilled") setDocuments(documentsResult.value);
-      if (graphResult.status === "fulfilled") setGraph(graphResult.value);
-      if (metricsResult.status === "fulfilled") setEvaluationMetrics(metricsResult.value);
+        if (documentsResult.status === "fulfilled") setDocuments(documentsResult.value);
+        if (graphResult.status === "fulfilled") setGraph(graphResult.value);
+        if (metricsResult.status === "fulfilled") setEvaluationMetrics(metricsResult.value);
+        if (activityResult.status === "fulfilled") {
+          if (!Array.isArray(activityResult.value)) {
+            setDashboardActivityError("Recent activity response was incomplete.");
+          } else {
+            setDashboardActivity(activityResult.value.filter((item): item is DashboardActivity =>
+              isRecord(item)
+              && typeof item.id === "string"
+              && (item.type === "document"
+                || item.type === "chat"
+                || item.type === "evaluation"
+                || item.type === "workflow")
+              && typeof item.title === "string"
+              && typeof item.status === "string"
+              && typeof item.created_at === "string"
+            ));
+          }
+        } else {
+          setDashboardActivityError(
+            activityResult.reason instanceof Error
+              ? activityResult.reason.message
+              : "Could not load recent activity."
+          );
+        }
 
-      const failures = [
-        documentsResult.status === "rejected" ? "documents" : null,
-        graphResult.status === "rejected" ? "the knowledge graph" : null,
-        metricsResult.status === "rejected" ? "evaluation metrics" : null
-      ].filter((failure): failure is string => failure !== null);
-      if (failures.length) {
-        showNotice(`Could not load ${failures.join(", ")}. Select Refresh to retry.`);
-      } else if (healthSnapshot.processing_ready === false) {
-        showNotice(
-          "The API is available, but its background worker is offline. Queued processing will wait for a worker.",
-          "info",
-        );
-      } else {
-        setNotice("");
+        const failures = [
+          documentsResult.status === "rejected" ? "documents" : null,
+          graphResult.status === "rejected" ? "the knowledge graph" : null,
+          metricsResult.status === "rejected" ? "evaluation metrics" : null,
+        ].filter((failure): failure is string => failure !== null);
+        if (failures.length) {
+          showNotice(`Could not load ${failures.join(", ")}. Select Refresh to retry.`);
+        } else if (healthSnapshot.processing_ready === false) {
+          showNotice(
+            "The API is available, but its background worker is offline. Queued processing will wait for a worker.",
+            "info",
+          );
+        } else {
+          setNotice("");
+        }
+      } finally {
+        if (isSessionCurrent(epoch, token)) setDashboardActivityLoading(false);
       }
     })();
 
@@ -630,6 +812,134 @@ export default function App() {
     }
   }
 
+  async function loadUserSettings(): Promise<void> {
+      try {
+        const settings = await api("/settings");
+        if (
+          !isRecord(settings)
+          || typeof settings.email !== "string"
+          || !isRecord(settings.preferences)
+        ) {
+          throw new Error("The settings response was incomplete.");
+        }
+        const preferences = settings.preferences;
+        const answerModePreference = preferences.default_answer_mode;
+        const topKPreference = preferences.default_top_k;
+        const minScorePreference = preferences.default_min_score;
+        if (
+          (answerModePreference !== "auto"
+            && answerModePreference !== "documents"
+            && answerModePreference !== "general")
+          || typeof topKPreference !== "number"
+          || !Number.isFinite(topKPreference)
+          || topKPreference < 1
+          || topKPreference > 20
+          || typeof minScorePreference !== "number"
+          || !Number.isFinite(minScorePreference)
+          || minScorePreference < 0
+          || minScorePreference > 1
+        ) {
+          throw new Error("The settings response contained invalid preferences.");
+        }
+        const normalizedPreferences: UserPreferences = {
+          default_answer_mode: answerModePreference,
+          default_top_k: topKPreference,
+          default_min_score: minScorePreference,
+        };
+        setSettingsEmail(settings.email);
+        setSettingsPreferences(normalizedPreferences);
+        setAnswerMode(normalizedPreferences.default_answer_mode);
+        setChatTopK(normalizedPreferences.default_top_k);
+        setChatMinScore(normalizedPreferences.default_min_score);
+      } catch (error) {
+        showNotice(error instanceof Error ? error.message : "Could not load settings.");
+      }
+  }
+
+  async function saveUserSettings(): Promise<void> {
+      try {
+        const settings = await api("/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: settingsEmail,
+            preferences: settingsPreferences,
+          }),
+        });
+        setSettingsEmail(settings.email);
+        setSettingsPreferences(settings.preferences);
+        setAnswerMode(settings.preferences.default_answer_mode);
+        setChatTopK(settings.preferences.default_top_k);
+        setChatMinScore(settings.preferences.default_min_score);
+        showNotice("Settings saved.", "success");
+      } catch (error) {
+        showNotice(error instanceof Error ? error.message : "Could not save settings.");
+      }
+  }
+
+  async function loadWorkflowHistory(): Promise<void> {
+      try {
+        const history = await api("/workflow/history");
+        if (!Array.isArray(history)) {
+          throw new Error("The workflow history response was incomplete.");
+        }
+        setWorkflowHistory(history.filter((run): run is WorkflowHistoryRun =>
+          isRecord(run)
+          && typeof run.id === "string"
+          && typeof run.question === "string"
+          && typeof run.status === "string"
+          && Array.isArray(run.trace)
+          && typeof run.created_at === "string"
+        ));
+      } catch (error) {
+        showNotice(error instanceof Error ? error.message : "Could not load workflow history.");
+    }
+  }
+
+  async function loadGoldenDatasets(): Promise<void> {
+      try {
+        const datasets = await api("/evaluation/datasets");
+        setGoldenDatasets(datasets);
+        if (
+          !datasets.some((dataset: GoldenDatasetSummary) => dataset.id === selectedGoldenDatasetId)
+        ) {
+          setSelectedGoldenDatasetId(datasets[0]?.id || "");
+        }
+      } catch (error) {
+        showNotice(error instanceof Error ? error.message : "Could not load golden datasets.");
+      }
+  }
+
+  async function loadGoldenDatasetDetail(datasetId: string): Promise<void> {
+      try {
+        const detail = await api(`/evaluation/datasets/${datasetId}`);
+        setGoldenDatasetDetail(detail);
+        if (
+          !detail.versions.some(
+            (version: GoldenDatasetVersionSummary) =>
+              version.version === selectedGoldenDatasetVersion
+          )
+        ) {
+          setSelectedGoldenDatasetVersion(detail.versions[0]?.version || "");
+        }
+      } catch (error) {
+        showNotice(error instanceof Error ? error.message : "Could not load the golden dataset.");
+      }
+  }
+
+  async function loadGoldenDatasetVersionDetail(
+      datasetId: string,
+      version: string,
+    ): Promise<void> {
+      try {
+        setGoldenDatasetVersionDetail(
+          await api(`/evaluation/datasets/${datasetId}/versions/${encodeURIComponent(version)}`)
+        );
+      } catch (error) {
+        showNotice(error instanceof Error ? error.message : "Could not load the dataset version.");
+    }
+  }
+
   useEffect(() => {
     setProviderOptIn(false);
     if (tab !== "Evaluation" || !authenticated) return;
@@ -638,6 +948,39 @@ export default function App() {
       evaluationHistorySequence.current += 1;
     };
   }, [tab, authenticated]);
+
+  useEffect(() => {
+    if (!authenticated) return;
+    if (tab === "Settings") void loadUserSettings();
+    if (tab === "Workflow") void loadWorkflowHistory();
+  }, [tab, authenticated]);
+
+  useEffect(() => {
+    if (
+      tab !== "Golden Datasets"
+      || !authenticated
+      || !selectedGoldenDatasetId
+    ) {
+      return;
+    }
+    void loadGoldenDatasetDetail(selectedGoldenDatasetId);
+  }, [tab, authenticated, selectedGoldenDatasetId]);
+
+  useEffect(() => {
+    if (
+      tab !== "Golden Datasets"
+      || !authenticated
+      || !selectedGoldenDatasetId
+      || !selectedGoldenDatasetVersion
+    ) {
+      setGoldenDatasetVersionDetail(null);
+      return;
+    }
+    void loadGoldenDatasetVersionDetail(
+      selectedGoldenDatasetId,
+      selectedGoldenDatasetVersion,
+    );
+  }, [tab, authenticated, selectedGoldenDatasetId, selectedGoldenDatasetVersion]);
 
   function clearHealthRetryTimer(): void {
     if (healthRetryTimer.current !== null) {
@@ -650,7 +993,7 @@ export default function App() {
     timeoutMs: number,
     allowAutomaticRetry: boolean,
     controller: AbortController,
-  ): Promise<void> {
+  ): Promise<HealthCheckOutcome> {
     const sequence = ++healthCheckSequence.current;
     healthRef.current = { ...healthRef.current, status: "checking" };
     setHealth(healthRef.current);
@@ -661,7 +1004,7 @@ export default function App() {
         const data = await response.json().catch(() => ({}));
         return { ok: response.ok, data };
       }, timeoutMs, HEALTH_CHECK_TIMEOUT_MESSAGE, controller);
-      if (sequence !== healthCheckSequence.current) return;
+      if (sequence !== healthCheckSequence.current) return "cancelled";
 
       const nextHealth = {
         ...result.data,
@@ -690,8 +1033,17 @@ export default function App() {
       } else {
         setHealthError(apiErrorMessage(result.data));
       }
+      return result.ok ? "success" : "failure";
     } catch (error) {
-      if (sequence !== healthCheckSequence.current) return;
+      const timeoutFailure =
+        error instanceof Error
+        && error.message === HEALTH_CHECK_TIMEOUT_MESSAGE;
+      if (
+        sequence !== healthCheckSequence.current
+        || (controller.signal.aborted && !timeoutFailure)
+      ) {
+        return "cancelled";
+      }
       healthRef.current = { status: "unavailable", auth_required: null };
       setHealth(healthRef.current);
       setHealthError(error instanceof Error
@@ -707,6 +1059,7 @@ export default function App() {
           void checkBackendHealth({ timeoutMs: HEALTH_RETRY_TIMEOUT_MS });
         }, HEALTH_RETRY_DELAY_MS);
       }
+      return "failure";
     } finally {
       if (healthAbortController.current === controller) {
         healthAbortController.current = null;
@@ -720,7 +1073,7 @@ export default function App() {
       allowAutomaticRetry?: boolean;
       supersede?: boolean;
     } = {},
-  ): Promise<void> {
+  ): Promise<HealthCheckOutcome> {
     clearHealthRetryTimer();
     if (options.supersede) {
       healthAbortController.current?.abort();
@@ -743,6 +1096,43 @@ export default function App() {
     });
     healthCheckInFlight.current = trackedRequest;
     return trackedRequest;
+  }
+
+  function clearRefreshFeedbackTimer(): void {
+    if (refreshFeedbackTimer.current !== null) {
+      window.clearTimeout(refreshFeedbackTimer.current);
+      refreshFeedbackTimer.current = null;
+    }
+  }
+
+  async function refreshWorkspaceAndHealth(): Promise<void> {
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    const sequence = ++refreshSequence.current;
+    clearRefreshFeedbackTimer();
+    setRefreshFeedback("loading");
+    try {
+      const result = await runWorkspaceRefreshTasks(
+        refresh,
+        () => checkBackendHealth({ supersede: true }),
+      );
+      if (sequence !== refreshSequence.current) return;
+      if (result.error !== undefined) {
+        showNotice(
+          result.error instanceof Error
+            ? result.error.message
+            : "Workspace refresh failed.",
+        );
+      }
+      setRefreshFeedback(result.feedback);
+      if (result.feedback === "idle") return;
+      refreshFeedbackTimer.current = window.setTimeout(() => {
+        if (sequence === refreshSequence.current) setRefreshFeedback("idle");
+        refreshFeedbackTimer.current = null;
+      }, REFRESH_FEEDBACK_RESET_MS);
+    } finally {
+      refreshInFlight.current = false;
+    }
   }
 
   async function performInitialization(epoch: number): Promise<boolean> {
@@ -938,6 +1328,9 @@ export default function App() {
       healthAbortController.current = null;
       healthCheckInFlight.current = null;
       healthCheckSequence.current += 1;
+      clearRefreshFeedbackTimer();
+      refreshSequence.current += 1;
+      refreshInFlight.current = false;
     };
   }, []);
 
@@ -988,6 +1381,9 @@ export default function App() {
     };
     if (tab === "Golden Datasets" || tab === "Evaluation") {
       api("/evaluation/golden").then(applyIfCurrent(setGoldenExamples)).catch(reportIfCurrent);
+    }
+    if (tab === "Golden Datasets") {
+      void loadGoldenDatasets();
     }
     if (tab === "Settings") {
       api("/llm/status").then(applyIfCurrent(setProviderStatus)).catch(reportIfCurrent);
@@ -1164,7 +1560,8 @@ export default function App() {
         body: JSON.stringify({
           question: userQuestion,
           conversation_id: conversationId,
-          top_k: 5,
+          top_k: chatTopK,
+          min_score: chatMinScore,
           answer_mode: answerMode
         })
       });
@@ -1319,6 +1716,229 @@ export default function App() {
     }
   }
 
+  async function createGoldenDataset() {
+    const name = goldenDatasetName.trim();
+    if (!name) {
+      showNotice("Enter a golden dataset name.");
+      return;
+    }
+    try {
+      const created = await api("/evaluation/datasets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      setGoldenDatasetName("");
+      setSelectedGoldenDatasetId(created.id);
+      await loadGoldenDatasets();
+      showNotice(`Created golden dataset ${created.name}.`, "success");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not create the golden dataset.");
+    }
+  }
+
+  async function renameGoldenDataset() {
+    const name = goldenDatasetName.trim();
+    if (!selectedGoldenDatasetId || !name) {
+      showNotice("Select a dataset and enter a new name.");
+      return;
+    }
+    try {
+      await api(`/evaluation/datasets/${selectedGoldenDatasetId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      setGoldenDatasetName("");
+      await loadGoldenDatasets();
+      await loadGoldenDatasetDetail(selectedGoldenDatasetId);
+      showNotice("Golden dataset renamed.", "success");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not rename the golden dataset.");
+    }
+  }
+
+  async function deleteGoldenDataset() {
+    if (!selectedGoldenDatasetId) return;
+    try {
+      await api(`/evaluation/datasets/${selectedGoldenDatasetId}`, { method: "DELETE" });
+      setSelectedGoldenDatasetId("");
+      setGoldenDatasetDetail(null);
+      setGoldenDatasetVersionDetail(null);
+      await loadGoldenDatasets();
+      showNotice("Golden dataset deleted.", "success");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not delete the golden dataset.");
+    }
+  }
+
+  async function createGoldenDatasetVersion() {
+    if (!selectedGoldenDatasetId) {
+      showNotice("Select a golden dataset first.");
+      return;
+    }
+    try {
+      const parsed = JSON.parse(datasetText);
+      const examples = Array.isArray(parsed) ? parsed : parsed.examples;
+      if (!Array.isArray(examples) || examples.length === 0) {
+        throw new Error("Provide at least one golden example.");
+      }
+      const version = (
+        Array.isArray(parsed) ? goldenDatasetVersion : parsed.version || goldenDatasetVersion
+      ).trim();
+      if (!version) throw new Error("Provide a dataset version.");
+      const chunkIds = Array.isArray(parsed?.chunks)
+        ? parsed.chunks.map((chunk: any) => chunk?.id).filter((id: unknown): id is string =>
+          typeof id === "string" && id.length > 0
+        )
+        : [];
+      const created = await api(
+        `/evaluation/datasets/${selectedGoldenDatasetId}/versions`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            version,
+            schema_version: Array.isArray(parsed) ? 1 : parsed.schema_version || 1,
+            chunk_ids: chunkIds,
+            examples,
+          }),
+        },
+      );
+      setSelectedGoldenDatasetVersion(created.version);
+      await loadGoldenDatasetDetail(selectedGoldenDatasetId);
+      await loadGoldenDatasetVersionDetail(selectedGoldenDatasetId, created.version);
+      showNotice(`Created dataset version ${created.version}.`, "success");
+    } catch (error) {
+      showNotice(error instanceof SyntaxError
+        ? "Golden dataset JSON is invalid."
+        : error instanceof Error ? error.message : "Could not create the dataset version.");
+    }
+  }
+
+  async function publishGoldenDatasetVersion() {
+    if (!selectedGoldenDatasetId || !selectedGoldenDatasetVersion) return;
+    try {
+      await api(
+        `/evaluation/datasets/${selectedGoldenDatasetId}/versions/${encodeURIComponent(
+          selectedGoldenDatasetVersion
+        )}/publish`,
+        { method: "POST" },
+      );
+      await loadGoldenDatasetDetail(selectedGoldenDatasetId);
+      await loadGoldenDatasetVersionDetail(
+        selectedGoldenDatasetId,
+        selectedGoldenDatasetVersion,
+      );
+      showNotice("Dataset version published.", "success");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not publish the dataset version.");
+    }
+  }
+
+  async function deleteGoldenDatasetVersion() {
+    if (!selectedGoldenDatasetId || !selectedGoldenDatasetVersion) return;
+    try {
+      await api(
+        `/evaluation/datasets/${selectedGoldenDatasetId}/versions/${encodeURIComponent(
+          selectedGoldenDatasetVersion
+        )}`,
+        { method: "DELETE" },
+      );
+      setSelectedGoldenDatasetVersion("");
+      setGoldenDatasetVersionDetail(null);
+      await loadGoldenDatasetDetail(selectedGoldenDatasetId);
+      showNotice("Dataset version deleted.", "success");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not delete the dataset version.");
+    }
+  }
+
+  async function saveGoldenDatasetExample() {
+    if (!selectedGoldenDatasetId || !selectedGoldenDatasetVersion) {
+      showNotice("Select a dataset version first.");
+      return;
+    }
+    try {
+      const parsed = JSON.parse(datasetText);
+      const example = Array.isArray(parsed)
+        ? parsed[0]
+        : parsed.examples?.[0] || parsed;
+      if (!example || typeof example.question !== "string") {
+        throw new Error("Provide a valid golden example.");
+      }
+      const path = `/evaluation/datasets/${selectedGoldenDatasetId}/versions/${encodeURIComponent(
+        selectedGoldenDatasetVersion
+      )}/examples${editingGoldenExampleId ? `/${editingGoldenExampleId}` : ""}`;
+      await api(path, {
+        method: editingGoldenExampleId ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(example),
+      });
+      setEditingGoldenExampleId("");
+      await loadGoldenDatasetVersionDetail(
+        selectedGoldenDatasetId,
+        selectedGoldenDatasetVersion,
+      );
+      showNotice(
+        editingGoldenExampleId ? "Golden example updated." : "Golden example created.",
+        "success",
+      );
+    } catch (error) {
+      showNotice(error instanceof SyntaxError
+        ? "Golden example JSON is invalid."
+        : error instanceof Error ? error.message : "Could not save the golden example.");
+    }
+  }
+
+  async function deleteGoldenDatasetExample(exampleId: string) {
+    if (!selectedGoldenDatasetId || !selectedGoldenDatasetVersion) return;
+    try {
+      await api(
+        `/evaluation/datasets/${selectedGoldenDatasetId}/versions/${encodeURIComponent(
+          selectedGoldenDatasetVersion
+        )}/examples/${exampleId}`,
+        { method: "DELETE" },
+      );
+      await loadGoldenDatasetVersionDetail(
+        selectedGoldenDatasetId,
+        selectedGoldenDatasetVersion,
+      );
+      showNotice("Golden example deleted.", "success");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not delete the golden example.");
+    }
+  }
+
+  async function runSelectedGoldenDatasetVersion() {
+    if (!selectedGoldenDatasetId || !selectedGoldenDatasetVersion) {
+      showNotice("Select a golden dataset version first.");
+      return;
+    }
+    const allowProvider = providerOptIn;
+    setBusy(true);
+    try {
+      const result = await api(
+        `/evaluation/datasets/${selectedGoldenDatasetId}/versions/${encodeURIComponent(
+          selectedGoldenDatasetVersion
+        )}/run`,
+        {
+          method: "POST",
+          headers: allowProvider ? { "X-Evaluation-Provider-Opt-In": "true" } : {},
+        },
+      );
+      setEvalData(result);
+      setEvaluationMetrics(result.metrics);
+      void loadEvaluationHistory();
+      showNotice("Dataset version evaluation completed.", "success");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Evaluation failed.");
+    } finally {
+      setProviderOptIn(false);
+      setBusy(false);
+    }
+  }
+
   async function runSavedEvaluation() {
     const allowProvider = providerOptIn;
     setBusy(true);
@@ -1403,6 +2023,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question, top_k: 5 })
       }));
+      await loadWorkflowHistory();
     } catch (error) {
       showNotice(error instanceof Error ? error.message : "Workflow failed.");
     } finally {
@@ -1442,6 +2063,15 @@ export default function App() {
     (total, document) => total + (Number(document.chunks) || 0),
     0
   );
+  const processedDocumentCount = documents.filter(
+    (document) => document.status === "COMPLETED"
+  ).length;
+  const pendingDocumentCount = documents.filter(
+    (document) => ["PENDING", "QUEUED", "PROCESSING"].includes(document.status)
+  ).length;
+  const failedDocumentCount = documents.filter(
+    (document) => document.status === "FAILED"
+  ).length;
   const activeEvaluationMetrics = evalData?.metrics || evaluationMetrics;
 
   const nav: Array<[WorkspaceSection, React.ComponentType<any>]> = [
@@ -1512,7 +2142,21 @@ export default function App() {
           <div><span className="eyebrow">DOCUMENT INTELLIGENCE</span><h1>{tab}</h1></div>
           <div className="topbar-actions">
             <button className="secondary-button" onClick={signOut} aria-label="Sign out"><LogOut size={16} /> Sign out</button>
-            <button className="secondary-button" onClick={() => { void checkBackendHealth({ supersede: true }); void refresh(); }} aria-label="Refresh workspace"><RefreshCw size={16} /> Refresh</button>
+            <button
+              className={`secondary-button global-refresh-button refresh-${refreshFeedback}`}
+              onClick={() => { void refreshWorkspaceAndHealth(); }}
+              aria-label={REFRESH_BUTTON_LABELS[refreshFeedback]}
+              aria-busy={refreshFeedback === "loading"}
+              title={REFRESH_BUTTON_TOOLTIPS[refreshFeedback]}
+              disabled={refreshFeedback === "loading"}
+            >
+              {refreshFeedback === "success"
+                ? <CheckCircle2 size={16} />
+                : refreshFeedback === "error"
+                  ? <AlertCircle size={16} />
+                  : <RefreshCw className={refreshFeedback === "loading" ? "refresh-spin" : ""} size={16} />}
+              <span>Refresh</span>
+            </button>
           </div>
         </header>
 
@@ -1534,10 +2178,46 @@ export default function App() {
             </section>
             <div className="metrics-grid">
               <Metric icon={FileText} label="Documents" value={documents.length} tone="lavender" />
+              <Metric icon={CheckCircle2} label="Processed documents" value={processedDocumentCount} tone="mint" />
+              <Metric icon={Activity} label="Pending documents" value={pendingDocumentCount} tone="blue" />
+              <Metric icon={AlertCircle} label="Failed documents" value={failedDocumentCount} tone="coral" />
               <Metric icon={Database} label="Indexed chunks" value={indexedChunkCount} tone="blue" />
               <Metric icon={Network} label="Graph nodes" value={graph.nodes.length} tone="mint" />
               <Metric icon={Activity} label="Evaluation examples" value={evaluationMetrics?.examples ?? "—"} tone="coral" />
             </div>
+            <section className="dashboard-activity">
+              <SectionTitle title="Recent activity" subtitle="Latest owner-scoped application records" />
+              {dashboardActivityLoading && <p role="status">Loading recent activity…</p>}
+              {dashboardActivityError && (
+                <div className="dashboard-activity-error" role="alert">
+                  <p>{dashboardActivityError}</p>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => void refresh()}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+              {!dashboardActivityLoading && !dashboardActivityError && dashboardActivity.length === 0 && (
+                <p>No recent activity yet.</p>
+              )}
+              {!dashboardActivityLoading && dashboardActivity.length > 0 && (
+                <div className="dashboard-activity-list">
+                  {dashboardActivity.map((item) =>
+                    <article key={`${item.type}-${item.id}`}>
+                      <strong>{item.type}</strong>
+                      <p>{item.title}</p>
+                      <span>{item.status}</span>
+                      <time dateTime={item.created_at}>
+                        {new Date(item.created_at).toLocaleString()}
+                      </time>
+                    </article>
+                  )}
+                </div>
+              )}
+            </section>
             <SectionTitle title="Platform pipeline" subtitle="Live components in the end-to-end workflow" />
             <div className="capability-grid">
               {[
@@ -1984,6 +2664,12 @@ export default function App() {
                           <time dateTime={run.created_at}>{dateLabel}</time>
                           <span>{run.methodology}</span>
                         </div>
+                        {(run.dataset_name || run.dataset_id || run.dataset_version) && (
+                          <p className="evaluation-history-no-metrics">
+                            {run.dataset_name || run.dataset_id}
+                            {run.dataset_version ? ` · ${run.dataset_version}` : ""}
+                          </p>
+                        )}
                         {metrics.length > 0 ? (
                           <dl className="evaluation-history-metrics">
                             {metrics.map((metric) => (
@@ -2009,14 +2695,93 @@ export default function App() {
 
         {tab === "Golden Datasets" && (
           <div className="panel">
-            <SectionTitle title="Golden dataset editor" subtitle="Versioned examples can include extraction labels, source chunks, and relevance judgments" />
+            <SectionTitle title="Golden dataset manager" subtitle="Create datasets, publish immutable versions, and evaluate a selected version" />
+            <div className="dataset-actions">
+              <input
+                value={goldenDatasetName}
+                onChange={(event) => setGoldenDatasetName(event.target.value)}
+                placeholder="Golden dataset name"
+              />
+              <button className="primary-button" onClick={createGoldenDataset}>Create dataset</button>
+              <button className="secondary-button" disabled={!selectedGoldenDatasetId} onClick={renameGoldenDataset}>Rename selected</button>
+              <button className="secondary-button" disabled={!selectedGoldenDatasetId} onClick={deleteGoldenDataset}>Delete selected</button>
+            </div>
+            {goldenDatasets.length > 0 && <div className="saved-examples">
+              <h3>Datasets ({goldenDatasets.length})</h3>
+              {goldenDatasets.map((dataset) =>
+                <div key={dataset.id}>
+                  <button
+                    className="secondary-button"
+                    onClick={() => setSelectedGoldenDatasetId(dataset.id)}
+                  >
+                    {dataset.name}{dataset.legacy ? " (legacy)" : ""}
+                  </button>
+                  <small>{dataset.version_count || 0} version(s)</small>
+                </div>
+              )}
+            </div>}
+            {goldenDatasetDetail && <div className="saved-examples">
+              <h3>{goldenDatasetDetail.name} versions</h3>
+              {goldenDatasetDetail.versions.map((version) =>
+                <div key={version.version}>
+                  <button
+                    className="secondary-button"
+                    onClick={() => setSelectedGoldenDatasetVersion(version.version)}
+                  >
+                    {version.version} · {version.status}
+                  </button>
+                  <small>{version.example_count || 0} example(s), {version.chunk_count || 0} chunk(s)</small>
+                </div>
+              )}
+            </div>}
+            <div className="dataset-actions">
+              <input
+                value={goldenDatasetVersion}
+                onChange={(event) => setGoldenDatasetVersion(event.target.value)}
+                placeholder="Dataset version"
+              />
+              <button className="primary-button" disabled={!selectedGoldenDatasetId} onClick={createGoldenDatasetVersion}>Create version</button>
+              <button className="secondary-button" disabled={!selectedGoldenDatasetVersion} onClick={publishGoldenDatasetVersion}>Publish version</button>
+              <button className="secondary-button" disabled={!selectedGoldenDatasetVersion} onClick={deleteGoldenDatasetVersion}>Delete draft version</button>
+              <button className="primary-button" disabled={busy || !selectedGoldenDatasetVersion} onClick={runSelectedGoldenDatasetVersion}>Run selected version</button>
+            </div>
             <textarea className="dataset-editor" value={datasetText} onChange={(event) => setDatasetText(event.target.value)} />
             <div className="dataset-actions">
-              <button className="primary-button" onClick={saveGoldenDataset}>Save examples</button>
+              <button className="primary-button" disabled={!selectedGoldenDatasetVersion} onClick={saveGoldenDatasetExample}>
+                {editingGoldenExampleId ? "Update example" : "Create example"}
+              </button>
+              <button className="secondary-button" onClick={saveGoldenDataset}>Save legacy examples</button>
               <button className="secondary-button" onClick={() => navigateToSection("Evaluation")}>Open evaluation</button>
             </div>
+            {goldenDatasetVersionDetail && <div className="saved-examples">
+              <h3>Version {goldenDatasetVersionDetail.version} examples ({goldenDatasetVersionDetail.examples.length})</h3>
+              {goldenDatasetVersionDetail.examples.map((example) =>
+                <div key={example.id}>
+                  <span>{example.question}<small>Position: {example.position ?? 0}</small></span>
+                  <div>
+                    <button
+                      className="icon-button"
+                      title="Edit golden example"
+                      onClick={() => {
+                        setEditingGoldenExampleId(example.id);
+                        setDatasetText(JSON.stringify(example, null, 2));
+                      }}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      className="icon-button"
+                      title="Delete golden example"
+                      onClick={() => void deleteGoldenDatasetExample(example.id)}
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>}
             {goldenExamples.length > 0 && <div className="saved-examples">
-              <h3>Saved examples ({goldenExamples.length})</h3>
+              <h3>Legacy saved examples ({goldenExamples.length})</h3>
               {goldenExamples.map((example) => <div key={example.id}><span>{example.question}<small>Dataset version: {example.dataset_version || "unversioned"}</small></span><button className="icon-button" title="Delete golden example" onClick={() => deleteGoldenExample(example.id)}><Trash2 size={15} /></button></div>)}
             </div>}
           </div>
@@ -2032,12 +2797,82 @@ export default function App() {
               <h3>Answer</h3><p>{workflowData.answer}</p>
               <h3>Advisory judge</h3><p>{workflowData.judge?.reason || "No judge result."}</p>
             </div>}
+            {workflowHistory.length > 0 && <div className="workflow-history">
+              <h3>Recent workflow runs</h3>
+              {workflowHistory.map((run) =>
+                <article key={run.id}>
+                  <strong>{run.status}</strong>
+                  <p>{run.question}</p>
+                  <small>{new Date(run.created_at).toLocaleString()}</small>
+                  {run.error && <p>{run.error}</p>}
+                </article>
+              )}
+            </div>}
           </div>
         )}
 
         {tab === "Settings" && (
           <div className="panel">
             <SectionTitle title="API and provider configuration" subtitle="Configure backend services through environment variables" />
+            <div className="settings-form">
+              <label>
+                Account email
+                <input
+                  type="email"
+                  value={settingsEmail}
+                  onChange={(event) => setSettingsEmail(event.target.value)}
+                />
+              </label>
+              <label>
+                Default answer mode
+                <select
+                  value={settingsPreferences.default_answer_mode}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    if (value === "auto" || value === "documents" || value === "general") {
+                      setSettingsPreferences((preferences) => ({
+                        ...preferences,
+                        default_answer_mode: value,
+                      }));
+                    }
+                  }}
+                >
+                  <option value="auto">Automatic</option>
+                  <option value="documents">Documents only</option>
+                  <option value="general">General knowledge</option>
+                </select>
+              </label>
+              <label>
+                Default retrieval count
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={settingsPreferences.default_top_k}
+                  onChange={(event) => setSettingsPreferences((preferences) => ({
+                    ...preferences,
+                    default_top_k: Number(event.target.value),
+                  }))}
+                />
+              </label>
+              <label>
+                Minimum relevance score
+                <input
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={settingsPreferences.default_min_score}
+                  onChange={(event) => setSettingsPreferences((preferences) => ({
+                    ...preferences,
+                    default_min_score: Number(event.target.value),
+                  }))}
+                />
+              </label>
+              <button className="primary-button" onClick={() => void saveUserSettings()}>
+                Save settings
+              </button>
+            </div>
             <div className="settings-grid">
               <article><strong>{providerName} · {providerStatus?.status || "checking"}</strong><p>{providerConfiguration} The API never returns key contents.</p><button className="secondary-button" onClick={() => api("/llm/validate", { method: "POST" }).then(setProviderStatus).catch((error) => showNotice(error.message))}>Validate credentials</button></article>
               <article><strong>Vector backend</strong><p>Set CHROMA_PERSIST_DIR for persistent vector storage. TF-IDF fallback remains available.</p></article>

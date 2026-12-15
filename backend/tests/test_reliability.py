@@ -18,8 +18,8 @@ from sqlalchemy.orm import sessionmaker
 from app.auth import hash_password, verify_password
 from app.db_models import (
     Base, ChatConversation, ChatMessage, Document, DocumentChunk, DocumentDeletion,
-    EvaluationRun, GraphEdge, GraphNode, HumanEvaluation, ProcessingJob, User,
-    WorkflowRun, utc_now,
+    EvaluationRun, GoldenDataset, GoldenDatasetVersion, GraphEdge, GraphNode,
+    HumanEvaluation, ProcessingJob, User, WorkflowRun, utc_now,
 )
 from app.evaluation import prf, run_evaluation
 from app.knowledge_graph import shortest_path, traverse
@@ -1412,6 +1412,43 @@ def test_concurrent_uploads_are_persisted(api_client):
         assert db.scalar(select(func.count()).select_from(GraphEdge).where(GraphEdge.relation == "CO_OCCURS")) == 3
 
 
+def test_reprocessing_replaces_stale_in_memory_chunks(api_client):
+    _client, session_factory, _engine, _main, _auth, _providers = api_client
+    from app.document_service import process_document
+    from app.state import state
+
+    with session_factory() as db:
+        db.add(Document(
+            id="reprocess-document",
+            owner_id=None,
+            filename="reprocess.txt",
+            status="FAILED",
+        ))
+        db.commit()
+
+    state.chunks.append({
+        "id": "reprocess-document-stale",
+        "document_id": "reprocess-document",
+        "filename": "reprocess.txt",
+        "chunk_index": 0,
+        "text": "Stale chunk text.",
+        "owner_id": None,
+    })
+    with session_factory() as db:
+        process_document(
+            db,
+            "reprocess-document",
+            b"Claim CLM-901 is active.",
+        )
+
+    chunks = [
+        chunk for chunk in state.chunks
+        if chunk.get("document_id") == "reprocess-document"
+    ]
+    assert len(chunks) == 1
+    assert chunks[0]["text"] == "Claim CLM-901 is active."
+
+
 def test_authenticated_routes_enforce_tenant_ownership(api_client, monkeypatch):
     client, _session_factory, _engine, main, auth, _providers = api_client
     monkeypatch.setattr(main, "AUTH_ENABLED", True)
@@ -1795,6 +1832,155 @@ def test_upload_request_limit_rejects_declared_and_streamed_oversize_bodies():
     ))
     assert streamed[0]["status"] == 413
     assert b"upload_request_too_large" in streamed[1]["body"]
+
+
+def test_user_settings_persist_owner_preferences_and_email(api_client, monkeypatch):
+    client, session_factory, _engine, main, auth, _providers = api_client
+    owner_headers = _register_authenticated_user(
+        client,
+        monkeypatch,
+        main,
+        auth,
+        "settings-owner@example.test",
+    )
+    other_headers = _register_authenticated_user(
+        client,
+        monkeypatch,
+        main,
+        auth,
+        "settings-other@example.test",
+    )
+
+    initial = client.get("/api/settings", headers=owner_headers)
+    assert initial.status_code == 200
+    assert initial.json()["email"] == "settings-owner@example.test"
+    assert initial.json()["preferences"] == {
+        "default_answer_mode": "auto",
+        "default_top_k": 5,
+        "default_min_score": 0.0,
+    }
+
+    updated = client.patch(
+        "/api/settings",
+        headers=owner_headers,
+        json={
+            "email": "settings-owner-updated@example.test",
+            "preferences": {
+                "default_answer_mode": "documents",
+                "default_top_k": 8,
+                "default_min_score": 0.25,
+            },
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.json()["email"] == "settings-owner-updated@example.test"
+    assert updated.json()["preferences"]["default_answer_mode"] == "documents"
+
+    reloaded = client.get("/api/settings", headers=owner_headers)
+    assert reloaded.status_code == 200
+    assert reloaded.json()["preferences"]["default_top_k"] == 8
+
+    conflict = client.patch(
+        "/api/settings",
+        headers=other_headers,
+        json={"email": "settings-owner-updated@example.test"},
+    )
+    assert conflict.status_code == 409
+
+    with session_factory() as db:
+        owner = db.scalar(
+            select(User).where(User.email == "settings-owner-updated@example.test")
+        )
+        assert owner is not None
+        assert owner.preferences["default_min_score"] == 0.25
+
+
+def test_dashboard_activity_is_owner_scoped_and_real(api_client, monkeypatch):
+    client, session_factory, _engine, main, auth, _providers = api_client
+    owner_headers = _register_authenticated_user(
+        client,
+        monkeypatch,
+        main,
+        auth,
+        "dashboard-owner@example.test",
+    )
+    other_headers = _register_authenticated_user(
+        client,
+        monkeypatch,
+        main,
+        auth,
+        "dashboard-other@example.test",
+    )
+    with session_factory() as db:
+        owner = db.scalar(
+            select(User).where(User.email == "dashboard-owner@example.test")
+        )
+        other = db.scalar(
+            select(User).where(User.email == "dashboard-other@example.test")
+        )
+        db.add_all([
+            Document(
+                id="dashboard-owner-document",
+                owner_id=owner.id,
+                filename="owner-document.txt",
+                status="COMPLETED",
+            ),
+            Document(
+                id="dashboard-other-document",
+                owner_id=other.id,
+                filename="other-document.txt",
+                status="COMPLETED",
+            ),
+            ChatMessage(
+                id="dashboard-owner-chat",
+                owner_id=owner.id,
+                question="Owner question?",
+                answer="Owner answer.",
+                generation_mode="document_grounded",
+                sources=[],
+            ),
+            EvaluationRun(
+                id="dashboard-owner-evaluation",
+                owner_id=owner.id,
+                metrics={"examples": 1},
+                results=[],
+                methodology="test",
+                dataset_name="Owner dataset",
+                dataset_version="owner-v1",
+            ),
+            WorkflowRun(
+                id="dashboard-owner-workflow",
+                owner_id=owner.id,
+                question="Owner workflow?",
+                status="COMPLETED",
+                trace=[],
+                result={},
+            ),
+        ])
+        db.commit()
+
+    owner_activity = client.get(
+        "/api/dashboard/activity",
+        headers=owner_headers,
+    )
+    assert owner_activity.status_code == 200
+    assert {item["type"] for item in owner_activity.json()} == {
+        "document",
+        "chat",
+        "evaluation",
+        "workflow",
+    }
+    assert all(
+        "other" not in item["title"].casefold()
+        for item in owner_activity.json()
+    )
+
+    other_activity = client.get(
+        "/api/dashboard/activity",
+        headers=other_headers,
+    )
+    assert other_activity.status_code == 200
+    assert [item["title"] for item in other_activity.json()] == ["other-document.txt"]
 
 
 def test_evaluation_request_limit_enforces_streamed_body_boundaries():
@@ -2559,6 +2745,261 @@ def test_golden_dataset_and_human_evaluation_are_persisted(api_client):
     })
     assert feedback.status_code == 201
     assert client.get("/api/evaluation/human").json()[0]["faithfulness"] == 3
+
+
+def test_first_class_golden_dataset_lifecycle_and_selected_run(
+    api_client,
+    monkeypatch,
+):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+    with session_factory() as db:
+        db.add(Document(
+            id="dataset-document",
+            owner_id=None,
+            filename="dataset.txt",
+        ))
+        db.add(DocumentChunk(
+            id="dataset-chunk",
+            document_id="dataset-document",
+            owner_id=None,
+            chunk_index=0,
+            text="Claim CLM-901 is active.",
+        ))
+        db.commit()
+
+    created = client.post(
+        "/api/evaluation/datasets",
+        json={"name": "Claims baseline"},
+    )
+    assert created.status_code == 201
+    dataset_id = created.json()["id"]
+
+    listed = client.get("/api/evaluation/datasets")
+    assert listed.status_code == 200
+    assert listed.json()[0]["id"] == dataset_id
+    assert client.get(f"/api/evaluation/datasets/{dataset_id}").status_code == 200
+
+    version = client.post(
+        f"/api/evaluation/datasets/{dataset_id}/versions",
+        json={
+            "version": "1.0.0",
+            "schema_version": 1,
+            "chunk_ids": ["dataset-chunk"],
+            "examples": [{
+                "question": "What is the claim status?",
+                "expected_keywords": ["active"],
+                "relevant_chunk_ids": ["dataset-chunk"],
+            }],
+        },
+    )
+    assert version.status_code == 201
+    assert version.json()["status"] == "draft"
+    assert version.json()["chunks"][0]["id"] == "dataset-chunk"
+
+    renamed = client.patch(
+        f"/api/evaluation/datasets/{dataset_id}",
+        json={"name": "Claims regression"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Claims regression"
+
+    publish = client.post(
+        f"/api/evaluation/datasets/{dataset_id}/versions/1.0.0/publish",
+    )
+    assert publish.status_code == 200
+    assert publish.json()["status"] == "published"
+
+    import app.evaluation as evaluation
+
+    observed = {}
+
+    def fake_run(dataset, chunks=None, owner_id=None, dataset_version=None, use_provider=False):
+        observed.update(
+            dataset=dataset,
+            chunks=chunks,
+            owner_id=owner_id,
+            dataset_version=dataset_version,
+            use_provider=use_provider,
+        )
+        return {
+            "metrics": {
+                "methodology": "first-class-dataset-test",
+                "dataset_version": dataset_version,
+            },
+            "results": [],
+        }
+
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    run = client.post(
+        f"/api/evaluation/datasets/{dataset_id}/versions/1.0.0/run",
+    )
+    assert run.status_code == 200
+    assert observed["chunks"][0]["id"] == "dataset-chunk"
+    assert observed["owner_id"] is None
+    assert observed["dataset_version"] == f"{dataset_id}@1.0.0"
+
+    with session_factory() as db:
+        dataset = db.get(GoldenDataset, dataset_id)
+        version_row = db.scalar(
+            select(GoldenDatasetVersion).where(
+                GoldenDatasetVersion.dataset_id == dataset_id,
+                GoldenDatasetVersion.version == "1.0.0",
+            )
+        )
+        stored_run = db.get(EvaluationRun, run.json()["id"])
+        assert dataset is not None
+        assert version_row is not None
+        assert stored_run.dataset_id == dataset_id
+        assert stored_run.dataset_name == "Claims regression"
+        assert stored_run.dataset_version == f"{dataset_id}@1.0.0"
+        assert stored_run.schema_version == 1
+        assert stored_run.dataset_version_id == version_row.id
+
+    history = client.get("/api/evaluation/history")
+    assert history.status_code == 200
+    assert history.json()[0]["dataset_id"] == dataset_id
+    assert history.json()[0]["dataset_version"] == f"{dataset_id}@1.0.0"
+
+    deleted = client.delete(f"/api/evaluation/datasets/{dataset_id}")
+    assert deleted.status_code == 200
+    assert client.get(f"/api/evaluation/datasets/{dataset_id}").status_code == 404
+
+
+def test_first_class_golden_dataset_example_crud_and_published_immutability(
+    api_client,
+):
+    client, _session_factory, _engine, _main, _auth, _providers = api_client
+    dataset_id = client.post(
+        "/api/evaluation/datasets",
+        json={"name": "Editable dataset"},
+    ).json()["id"]
+    version = client.post(
+        f"/api/evaluation/datasets/{dataset_id}/versions",
+        json={
+            "version": "1.0.0",
+            "schema_version": 1,
+            "chunk_ids": [],
+            "examples": [{
+                "question": "What is the source?",
+            }],
+        },
+    )
+    assert version.status_code == 201
+    example_id = version.json()["examples"][0]["id"]
+
+    updated = client.patch(
+        f"/api/evaluation/datasets/{dataset_id}/versions/1.0.0/examples/{example_id}",
+        json={
+            "question": "What is the updated source?",
+            "expected_keywords": ["updated"],
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.json()["question"] == "What is the updated source?"
+
+    created = client.post(
+        f"/api/evaluation/datasets/{dataset_id}/versions/1.0.0/examples",
+        json={"question": "What is another source?"},
+    )
+    assert created.status_code == 201
+
+    deleted = client.delete(
+        f"/api/evaluation/datasets/{dataset_id}/versions/1.0.0/examples/"
+        f"{created.json()['id']}"
+    )
+    assert deleted.status_code == 200
+
+    publish = client.post(
+        f"/api/evaluation/datasets/{dataset_id}/versions/1.0.0/publish",
+    )
+    assert publish.status_code == 200
+    immutable = client.patch(
+        f"/api/evaluation/datasets/{dataset_id}/versions/1.0.0/examples/{example_id}",
+        json={"question": "Should not update."},
+    )
+    assert immutable.status_code == 409
+
+
+def test_first_class_golden_dataset_routes_enforce_owner_scope(
+    api_client,
+    monkeypatch,
+):
+    client, session_factory, _engine, main, auth, _providers = api_client
+    owner_headers = _register_authenticated_user(
+        client,
+        monkeypatch,
+        main,
+        auth,
+        "dataset-owner@example.test",
+    )
+    other_headers = _register_authenticated_user(
+        client,
+        monkeypatch,
+        main,
+        auth,
+        "dataset-other@example.test",
+    )
+    with session_factory() as db:
+        other_user = db.scalar(
+            select(User).where(User.email == "dataset-other@example.test")
+        )
+        db.add(Document(
+            id="other-owner-dataset-document",
+            owner_id=other_user.id,
+            filename="other-owner.txt",
+        ))
+        db.add(DocumentChunk(
+            id="other-owner-dataset-chunk",
+            document_id="other-owner-dataset-document",
+            owner_id=other_user.id,
+            chunk_index=0,
+            text="Private other-owner source.",
+        ))
+        db.commit()
+
+    created = client.post(
+        "/api/evaluation/datasets",
+        headers=owner_headers,
+        json={"name": "Owner-only dataset"},
+    )
+    assert created.status_code == 201
+    dataset_id = created.json()["id"]
+
+    assert client.get(
+        "/api/evaluation/datasets",
+        headers=other_headers,
+    ).json() == []
+    assert client.get(
+        f"/api/evaluation/datasets/{dataset_id}",
+        headers=other_headers,
+    ).status_code == 404
+    assert client.post(
+        f"/api/evaluation/datasets/{dataset_id}/versions",
+        headers=other_headers,
+        json={
+            "version": "1.0.0",
+            "schema_version": 1,
+            "chunk_ids": [],
+            "examples": [{"question": "What is the source?"}],
+        },
+    ).status_code == 404
+
+    owner_version = client.post(
+        f"/api/evaluation/datasets/{dataset_id}/versions",
+        headers=owner_headers,
+        json={
+            "version": "1.0.0",
+            "schema_version": 1,
+            "chunk_ids": ["other-owner-dataset-chunk"],
+            "examples": [{"question": "What is the source?"}],
+        },
+    )
+    assert owner_version.status_code == 422
+
+    assert client.post(
+        f"/api/evaluation/datasets/{dataset_id}/versions/1.0.0/run",
+        headers=other_headers,
+    ).status_code == 404
 
 
 def test_saved_golden_dataset_rejects_conflicting_relevance_references(api_client):

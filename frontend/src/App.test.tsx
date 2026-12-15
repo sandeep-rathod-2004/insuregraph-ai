@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
-import App, { AssistantErrorBoundary } from "./App";
+import App, { AssistantErrorBoundary, runWorkspaceRefreshTasks } from "./App";
 import vercelConfig from "../vercel.json";
 
 function response(data: unknown, ok = true, status = ok ? 200 : 500) {
@@ -33,6 +33,7 @@ function installEvaluationHistoryApi(
     if (url.endsWith("/api/documents")) return response([]);
     if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
     if (url.endsWith("/api/evaluation/metrics")) return response({});
+    if (url.endsWith("/api/dashboard/activity")) return response([]);
     if (url.endsWith("/api/evaluation/golden")) {
       return response([{ id: "saved-example", question: "Test question" }]);
     }
@@ -191,6 +192,14 @@ describe("InsureGraph workspace", () => {
         status: "configured",
         usage: { requests: 2, prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 }
       });
+      if (url.endsWith("/api/settings")) return response({
+        email: "test@example.test",
+        preferences: {
+          default_answer_mode: "auto",
+          default_top_k: 5,
+          default_min_score: 0,
+        },
+      });
       if (url.endsWith("/api/documents/upload") && init?.method === "POST") {
         return response({ results: [{ filename: "blocked.zip", status: "FAILED", error_message: "Unsupported format." }] });
       }
@@ -198,6 +207,7 @@ describe("InsureGraph workspace", () => {
       if (url.endsWith("/api/evaluation/metrics")) return response({});
       if (url.endsWith("/api/evaluation/history")) return response([]);
       if (url.endsWith("/api/evaluation/golden")) return response([]);
+      if (url.endsWith("/api/workflow/history")) return response([]);
       if (url.endsWith("/api/graph")) return response(workspaceGraph());
       if (url.endsWith("/api/evaluation/run") && init?.method === "POST") return response({
         metrics: {
@@ -271,6 +281,49 @@ describe("InsureGraph workspace", () => {
     const requestUrls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
     expect(requestUrls.filter((url) => url.endsWith("/api/health"))).toHaveLength(1);
     expect(requestUrls.filter((url) => url.endsWith("/api/llm/status"))).toHaveLength(1);
+  });
+
+  it("renders real dashboard document counts and recent activity", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({
+        status: "ok",
+        auth_required: true,
+        processing_ready: true,
+      });
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) {
+        return response([
+          { id: "doc-completed", filename: "completed.txt", chunks: 2, status: "COMPLETED" },
+          { id: "doc-pending", filename: "pending.txt", chunks: 0, status: "PROCESSING" },
+          { id: "doc-failed", filename: "failed.txt", chunks: 0, status: "FAILED" },
+        ]);
+      }
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({ examples: 2 });
+      if (url.endsWith("/api/dashboard/activity")) {
+        return response([{
+          id: "activity-1",
+          type: "document",
+          title: "completed.txt",
+          status: "COMPLETED",
+          created_at: "2026-01-01T00:00:00Z",
+        }]);
+      }
+      if (url.endsWith("/api/evaluation/history")) return response([]);
+      if (url.endsWith("/api/evaluation/golden")) return response([]);
+      return response({});
+    }));
+
+    render(<App />);
+    expect(await screen.findByText("Processed documents")).toBeTruthy();
+    expect(dashboardMetricValue("Processed documents")).toBe("1");
+    expect(dashboardMetricValue("Pending documents")).toBe("1");
+    expect(dashboardMetricValue("Failed documents")).toBe("1");
+    expect(await screen.findByText("completed.txt")).toBeTruthy();
+    expect(screen.getByText("COMPLETED")).toBeTruthy();
   });
 
   it("keeps loaded Overview counts when the delayed health response arrives afterward", async () => {
@@ -553,6 +606,72 @@ describe("InsureGraph workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
     expect(await screen.findByText("Gemini · configured")).toBeTruthy();
     expect(screen.getByText(/AI_PROVIDER=gemini, GEMINI_API_KEY and GEMINI_MODEL/)).toBeTruthy();
+  });
+
+  it("loads and saves user settings and displays workflow history", async () => {
+    let settingsPatch = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        return response({ status: "ok", auth_required: true, processing_ready: true });
+      }
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/settings")) {
+        if (init?.method === "PATCH") {
+          settingsPatch += 1;
+          return response({
+            email: "updated@example.test",
+            preferences: {
+              default_answer_mode: "documents",
+              default_top_k: 8,
+              default_min_score: 0.25,
+            },
+          });
+        }
+        return response({
+          email: "test@example.test",
+          preferences: {
+            default_answer_mode: "auto",
+            default_top_k: 5,
+            default_min_score: 0,
+          },
+        });
+      }
+      if (url.endsWith("/api/workflow/history")) {
+        return response([{
+          id: "workflow-1",
+          question: "What is the claim status?",
+          status: "COMPLETED",
+          trace: [{ stage: "retrieve", status: "completed" }],
+          result: {},
+          created_at: "2026-01-01T00:00:00Z",
+        }]);
+      }
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/evaluation/history")) return response([]);
+      if (url.endsWith("/api/evaluation/golden")) return response([]);
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    const emailInput = await screen.findByLabelText("Account email");
+    await waitFor(() => expect((emailInput as HTMLInputElement).value).toBe("test@example.test"));
+    fireEvent.change(emailInput, { target: { value: "updated@example.test" } });
+    fireEvent.change(screen.getByLabelText("Default answer mode"), {
+      target: { value: "documents" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(settingsPatch).toBe(1));
+    expect(screen.getByText("Settings saved.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Workflow" }));
+    expect(await screen.findByText("What is the claim status?")).toBeTruthy();
+    expect(screen.getByText("COMPLETED")).toBeTruthy();
   });
 
   it("shows a readable per-file error without displaying undefined", async () => {
@@ -974,6 +1093,8 @@ describe("InsureGraph workspace", () => {
           llm_judge_relevance: null
         },
         methodology: "exact_keyword_matching",
+        dataset_name: "Claims baseline",
+        dataset_version: "dataset-1@1.0.0",
         created_at: "2025-02-01T10:00:00Z"
       },
       {
@@ -994,6 +1115,7 @@ describe("InsureGraph workspace", () => {
     expect(entries[0].querySelector("time")?.getAttribute("datetime")).toBe("2025-02-01T10:00:00Z");
     expect(entries[0].textContent).toContain("0.8");
     expect(entries[0].textContent).toContain("0.9");
+    expect(entries[0].textContent).toContain("Claims baseline · dataset-1@1.0.0");
     expect(entries[0].querySelectorAll(".evaluation-history-metric")).toHaveLength(4);
     expect(entries[1].querySelectorAll(".evaluation-history-metric")).toHaveLength(0);
     expect(entries[1].textContent).toContain("No precision, recall, F1");
@@ -1093,6 +1215,105 @@ describe("InsureGraph workspace", () => {
       .toBe("true");
     expect(screen.getByText("Provider opt-in was supplied for this run.")).toBeTruthy();
     await waitFor(() => expect(optIn.checked).toBe(false));
+  });
+
+  it("loads and runs a selected first-class golden dataset version", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.endsWith("/api/health")) {
+        return response({ status: "ok", auth_required: true, processing_ready: true });
+      }
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/evaluation/golden")) return response([]);
+      if (url.endsWith("/api/evaluation/datasets")) {
+        return response([{
+          id: "dataset-1",
+          name: "Claims baseline",
+          legacy: false,
+          version_count: 1,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+        }]);
+      }
+      if (url.endsWith("/api/evaluation/datasets/dataset-1")) {
+        return response({
+          id: "dataset-1",
+          name: "Claims baseline",
+          legacy: false,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+          versions: [{
+            version: "1.0.0",
+            schema_version: 1,
+            status: "published",
+            corpus_mode: "explicit",
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+            example_count: 1,
+            chunk_count: 1,
+          }],
+        });
+      }
+      if (url.endsWith("/api/evaluation/datasets/dataset-1/versions/1.0.0")) {
+        return response({
+          dataset_id: "dataset-1",
+          version: "1.0.0",
+          schema_version: 1,
+          status: "published",
+          corpus_mode: "explicit",
+          chunks: [{
+            id: "chunk-1",
+            document_id: "document-1",
+            filename: "claim.txt",
+            chunk_index: 0,
+            text: "Claim CLM-1 is active.",
+          }],
+          examples: [{
+            id: "example-1",
+            question: "What is the claim status?",
+            position: 0,
+          }],
+        });
+      }
+      if (
+        url.endsWith("/api/evaluation/datasets/dataset-1/versions/1.0.0/run")
+        && init?.method === "POST"
+      ) {
+        return response({
+          metrics: {
+            examples: 1,
+            keyword_precision: 1,
+            keyword_recall: 1,
+            keyword_f1: 1,
+          },
+          results: [],
+        });
+      }
+      if (url.endsWith("/api/evaluation/history")) return response([]);
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Golden Datasets" }));
+
+    expect(await screen.findByText("Claims baseline")).toBeTruthy();
+    expect(await screen.findByText("What is the claim status?")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Run selected version" }));
+
+    await waitFor(() => expect(
+      calls.some((call) =>
+        call.url.endsWith("/api/evaluation/datasets/dataset-1/versions/1.0.0/run")
+        && call.init?.method === "POST"
+      )
+    ).toBe(true));
+    expect(screen.getByText("Dataset version evaluation completed.")).toBeTruthy();
   });
 
   it("returns an expired-token session to the public authentication screen", async () => {
@@ -1211,6 +1432,122 @@ describe("InsureGraph workspace", () => {
 
     expect(screen.getByRole("alert").textContent).toContain("health check timed out");
     expect(screen.getByRole("button", { name: "Retry connection" })).toBeTruthy();
+  });
+
+  it("shows loading and success feedback and prevents duplicate refresh clicks", async () => {
+    let healthCalls = 0;
+    let documentCalls = 0;
+    let resolveManualHealth!: (value: ReturnType<typeof response>) => void;
+    const manualHealth = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveManualHealth = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        return healthCalls === 1
+          ? response({ status: "ok", auth_required: true, processing_ready: true })
+          : manualHealth;
+      }
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) {
+        documentCalls += 1;
+        return response([]);
+      }
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/conversations")) return response([]);
+      return response({});
+    }));
+
+    render(<App />);
+    const refreshButton = await screen.findByRole("button", { name: "Refresh workspace" });
+    await waitFor(() => expect(documentCalls).toBe(1));
+    await screen.findByText("Backend connected");
+    expect(refreshButton.getAttribute("title")).toBe("Refresh workspace health and data");
+
+    fireEvent.click(refreshButton);
+    expect(screen.getByRole("button", { name: "Refreshing workspace" }).hasAttribute("disabled"))
+      .toBe(true);
+    expect(screen.getByRole("button", { name: "Refreshing workspace" }).getAttribute("aria-busy"))
+      .toBe("true");
+    expect(screen.getByRole("button", { name: "Refreshing workspace" }).querySelector(".refresh-spin"))
+      .toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refreshing workspace" }));
+    await waitFor(() => expect(healthCalls).toBe(2));
+    expect(healthCalls).toBe(2);
+    expect(documentCalls).toBe(2);
+
+    await act(async () => {
+      resolveManualHealth(response({
+        status: "ok",
+        auth_required: true,
+        processing_ready: true,
+      }));
+    });
+    const successButton = await screen.findByRole("button", {
+      name: "Workspace refresh successful",
+    });
+    expect(successButton.getAttribute("title")).toBe("Workspace refreshed successfully");
+    expect(successButton.querySelector(".lucide-circle-check")).toBeTruthy();
+    expect(documentCalls).toBe(2);
+  });
+
+  it("shows error feedback when the manual health check fails", async () => {
+    let healthCalls = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        return healthCalls === 1
+          ? response({ status: "ok", auth_required: true, processing_ready: true })
+          : response({ status: "unavailable" }, false, 503);
+      }
+      if (url.endsWith("/api/llm/status")) {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/conversations")) return response([]);
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Refresh workspace" }));
+
+    const errorButton = await screen.findByRole("button", {
+      name: "Workspace refresh failed",
+    });
+    expect(errorButton.getAttribute("title")).toBe("Workspace refresh failed");
+    expect(errorButton.querySelector(".lucide-circle-alert")).toBeTruthy();
+    expect(healthCalls).toBe(2);
+  });
+
+  it("returns cancelled feedback when a health check is superseded", async () => {
+    const result = await runWorkspaceRefreshTasks(
+      async () => {},
+      async () => "cancelled",
+    );
+
+    expect(result.feedback).toBe("idle");
+    expect(result.error).toBeUndefined();
+  });
+
+  it("returns error feedback and preserves workspace refresh rejection", async () => {
+    const failure = new Error("Workspace data refresh failed.");
+    const result = await runWorkspaceRefreshTasks(
+      async () => {
+        throw failure;
+      },
+      async () => "success",
+    );
+
+    expect(result.feedback).toBe("error");
+    expect(result.error).toBe(failure);
   });
 
   it("uses a successful initial health check without scheduling a retry", async () => {

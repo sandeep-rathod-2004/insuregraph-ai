@@ -82,6 +82,9 @@ def process_document(
         ]
         retriever.add(indexed)
         state.documents[document_id] = document_to_dict(document)
+        state.chunks[:] = [
+            chunk for chunk in state.chunks if chunk.get("document_id") != document_id
+        ]
         state.chunks.extend(indexed)
         return document
     except Exception as exc:
@@ -109,6 +112,9 @@ def process_document(
             failed.progress = 100
             db.commit()
             state.documents[document_id] = document_to_dict(failed)
+        state.chunks[:] = [
+            chunk for chunk in state.chunks if chunk.get("document_id") != document_id
+        ]
         raise
 
 
