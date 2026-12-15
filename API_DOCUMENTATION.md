@@ -74,17 +74,36 @@ offsets. Graph queries are useful for tracing source support, not for treating
 co-occurrence as an asserted fact.
 
 ## Evaluation
-- `POST /api/evaluation/run` with `{"dataset_version":"insurance-core@1.0.0","dataset":[...],"chunks":[...]}`
+- `POST /api/evaluation/run` accepts a versioned dataset envelope:
+
+```json
+{
+  "dataset_id": "insurance-core",
+  "version": "1.0.0",
+  "schema_version": 1,
+  "chunks": [],
+  "examples": [{"question": "What is the stated deadline?"}]
+}
+```
+
+- The previous flat run request (`dataset`, `dataset_version`, and optional
+  `chunks`) remains supported and is normalized through the same dataset
+validation. When flat requests omit `chunks`, relevance references are
+checked against the current owner's stored chunks.
 - `POST /api/evaluation/run-golden` to evaluate saved examples.
 - `GET /api/evaluation/golden`, `POST /api/evaluation/golden`, `DELETE /api/evaluation/golden/{id}`
 - `GET /api/evaluation/metrics`, `GET /api/evaluation/history`
 - `POST /api/evaluation/human` and `GET /api/evaluation/human`
 - `POST /api/evaluation/judge` returns an advisory judge result or an explicit unavailable status.
 
-Run requests can include `dataset_version` and bounded `chunks` for a standalone
-fixture corpus. Saved examples persist extraction/relation labels, chunk/document
-relevance IDs, `top_k`, and their dataset version; one saved run must use a
-single version.
+The versioned envelope requires a dataset ID, version, integer `schema_version`
+of `1`, and 1–100 examples. It allows up to 500 chunks, including an empty
+chunk list when examples have no relevance references. Chunk IDs must be unique;
+relevant chunk and document IDs must identify chunks/documents in the envelope.
+The raw `POST /api/evaluation/run` body is limited to 16 MiB while streaming,
+and the normalized dataset has a separate 16 MiB serialized-size limit. A
+chunk's optional `owner_id` is ignored; ownership is never selected by request
+data. The CLI loader uses this same versioned schema and validation.
 
 Example evaluation item:
 

@@ -14,6 +14,7 @@ import networkx as nx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from pydantic import ValidationError
 from redis import Redis
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -53,7 +54,7 @@ from .llm import (
 from .models import (
     ChatConversationCreate, ChatConversationRename, ChatRequest, EvaluationRequest,
     GoldenExampleInput, GraphQuery, HumanEvaluationRequest, LoginRequest,
-    RegisterRequest, WorkflowRequest,
+    RegisterRequest, VersionedGoldenDataset, WorkflowRequest,
 )
 from .providers import ProviderError, provider
 from .processing_jobs import (
@@ -85,6 +86,7 @@ from .workflow_runs import (
 logger = logging.getLogger("insuregraph.api")
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_REQUEST_MB * 1024 * 1024
+MAX_EVALUATION_REQUEST_BYTES = 16 * 1024 * 1024
 
 
 class UploadRequestTooLarge(Exception):
@@ -152,6 +154,94 @@ class UploadRequestSizeLimitMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
+class EvaluationRequestTooLarge(Exception):
+    pass
+
+
+class EvaluationRequestSizeLimitMiddleware:
+    def __init__(self, app, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or scope["path"] != "/api/evaluation/run"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        content_length = headers.get(b"content-length")
+        if content_length is not None:
+            try:
+                declared_size = int(content_length)
+            except ValueError:
+                await self._send_error(send, 400, "invalid_content_length", "Invalid request size.")
+                return
+            if declared_size < 0:
+                await self._send_error(send, 400, "invalid_content_length", "Invalid request size.")
+                return
+            if declared_size > self.max_bytes:
+                await self._send_error(
+                    send,
+                    413,
+                    "evaluation_request_too_large",
+                    "Evaluation request exceeds the configured limit.",
+                )
+                return
+
+        received_size = 0
+        request_too_large = False
+
+        async def limited_receive():
+            nonlocal received_size, request_too_large
+            message = await receive()
+            if message["type"] == "http.request":
+                received_size += len(message.get("body", b""))
+                if received_size > self.max_bytes:
+                    request_too_large = True
+                    await self._send_error(
+                        send,
+                        413,
+                        "evaluation_request_too_large",
+                        "Evaluation request exceeds the configured limit.",
+                    )
+                    raise EvaluationRequestTooLarge()
+            return message
+
+        async def limited_send(message):
+            if not request_too_large:
+                await send(message)
+
+        try:
+            await self.app(scope, limited_receive, limited_send)
+        except EvaluationRequestTooLarge:
+            if not request_too_large:
+                await self._send_error(
+                    send,
+                    413,
+                    "evaluation_request_too_large",
+                    "Evaluation request exceeds the configured limit.",
+                )
+
+    @staticmethod
+    async def _send_error(send, status_code: int, code: str, message: str):
+        body = (
+            '{"detail":{"code":"' + code + '","message":"' + message + '"}}'
+        ).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     ensure_auth_configuration()
@@ -197,6 +287,10 @@ app = FastAPI(
 app.add_middleware(
     UploadRequestSizeLimitMiddleware,
     max_bytes=MAX_UPLOAD_REQUEST_BYTES,
+)
+app.add_middleware(
+    EvaluationRequestSizeLimitMiddleware,
+    max_bytes=MAX_EVALUATION_REQUEST_BYTES,
 )
 app.add_middleware(
     CORSMiddleware,
@@ -1103,18 +1197,58 @@ def graph_query(req: GraphQuery, user: User | None = Depends(current_user), db: 
 
 
 @app.post("/api/evaluation/run")
-def evaluation(req: EvaluationRequest, user: User | None = Depends(current_user), db: Session = Depends(get_db)):
+def evaluation(
+    req: EvaluationRequest | VersionedGoldenDataset,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+):
     from .evaluation import run_evaluation
 
+    if isinstance(req, EvaluationRequest):
+        examples = [item.model_dump() for item in req.dataset]
+        supplied_chunks = req.chunks is not None
+        validation_chunks = (
+            [chunk.model_dump() for chunk in req.chunks]
+            if supplied_chunks
+            else chunks_for_owner(db, user.id if user else None)
+        )
+        dataset_id = "api-evaluation"
+        version = req.dataset_version
+        result_dataset_version = req.dataset_version
+        run_chunks = validation_chunks if supplied_chunks else None
+    else:
+        examples = [item.model_dump() for item in req.examples]
+        validation_chunks = [chunk.model_dump() for chunk in req.chunks]
+        dataset_id = req.dataset_id
+        version = req.version
+        result_dataset_version = f"{req.dataset_id}@{req.version}"
+        run_chunks = validation_chunks
+
     try:
+        normalized = VersionedGoldenDataset(
+            dataset_id=dataset_id,
+            version=version,
+            schema_version=1,
+            chunks=validation_chunks,
+            examples=examples,
+        )
         return _run_and_store_evaluation(
-            [item.model_dump() for item in req.dataset],
+            [item.model_dump() for item in normalized.examples],
             user,
             db,
             run_evaluation,
-            dataset_version=req.dataset_version,
-            dataset_chunks=[chunk.model_dump() for chunk in req.chunks] if req.chunks is not None else None,
+            dataset_version=result_dataset_version,
+            dataset_chunks=run_chunks,
         )
+    except ValidationError as exc:
+        errors = [
+            {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
+            for error in exc.errors()
+        ]
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_dataset", "errors": errors},
+        ) from exc
     except ProviderError as exc:
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)})
 
@@ -1165,6 +1299,7 @@ def evaluate_saved_golden_dataset(user: User | None = Depends(current_user), db:
             status_code=422,
             detail="Saved examples from different dataset versions must be evaluated separately.",
         )
+    saved_version = next(iter(versions))
     dataset = [{
         "question": item.question,
         "expected_answer": item.expected_answer,
@@ -1180,13 +1315,29 @@ def evaluate_saved_golden_dataset(user: User | None = Depends(current_user), db:
         "min_score": item.min_score,
     } for item in examples]
     try:
+        normalized = VersionedGoldenDataset(
+            dataset_id="saved-examples",
+            version=saved_version,
+            schema_version=1,
+            chunks=chunks_for_owner(db, user.id if user else None),
+            examples=dataset,
+        )
         return _run_and_store_evaluation(
-            dataset,
+            [item.model_dump() for item in normalized.examples],
             user,
             db,
             run_evaluation,
-            dataset_version=f"saved-examples/{next(iter(versions))}",
+            dataset_version=f"saved-examples/{saved_version}",
         )
+    except ValidationError as exc:
+        errors = [
+            {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
+            for error in exc.errors()
+        ]
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_dataset", "errors": errors},
+        ) from exc
     except ProviderError as exc:
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)})
 

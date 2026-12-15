@@ -14,10 +14,13 @@ document/chunk IDs, and a separate extraction source text. The included sample
 is a synthetic regression fixture with hand-authored labels, not evidence of
 production human review.
 
-The evaluation API accepts the same entity, relationship, chunk-relevance, and
-extraction-text labels; its optional `chunks` field lets callers evaluate a
-versioned fixture without first inserting those fixture chunks as user
-documents. Saved examples retain those labels and their dataset version.
+The CLI loader and versioned `POST /api/evaluation/run` use the same Pydantic
+schema and validation. Empty `chunks` is valid for examples without relevance
+references; otherwise each relevant document/chunk ID must be present in the
+dataset corpus. The legacy flat API request remains supported and is normalized
+through this schema. Inline fixture chunks can be evaluated without inserting
+them as user documents. Client-supplied chunk `owner_id` values are ignored.
+Saved examples retain their labels and dataset version.
 
 Run the deterministic local evaluation from `backend`:
 

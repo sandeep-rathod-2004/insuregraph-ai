@@ -1797,6 +1797,249 @@ def test_upload_request_limit_rejects_declared_and_streamed_oversize_bodies():
     assert b"upload_request_too_large" in streamed[1]["body"]
 
 
+def test_evaluation_request_limit_enforces_streamed_body_boundaries():
+    from app.main import EvaluationRequestSizeLimitMiddleware
+
+    async def terminal_app(_scope, receive, send):
+        while True:
+            message = await receive()
+            if message["type"] != "http.request" or not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def run(chunks, max_bytes=8, path="/api/evaluation/run", headers=None):
+        sent = []
+        receive_calls = 0
+        messages = [
+            {
+                "type": "http.request",
+                "body": chunk,
+                "more_body": index < len(chunks) - 1,
+            }
+            for index, chunk in enumerate(chunks)
+        ]
+
+        async def receive():
+            nonlocal receive_calls
+            receive_calls += 1
+            return messages.pop(0)
+
+        async def send(message):
+            sent.append(message)
+
+        middleware = EvaluationRequestSizeLimitMiddleware(terminal_app, max_bytes)
+        await middleware(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "headers": headers or [],
+            },
+            receive,
+            send,
+        )
+        return sent, receive_calls
+
+    below_limit, _ = asyncio.run(run([b'{"a":1}']))
+    at_limit, _ = asyncio.run(run([b'{"a":12}']))
+    above_limit, _ = asyncio.run(run([b'{"a":123}']))
+    whitespace_heavy, calls = asyncio.run(run([b'{"a":1}', b"  "]))
+    unrelated_endpoint, _ = asyncio.run(run(
+        [b'{"a":123}'],
+        path="/api/evaluation/history",
+    ))
+    declared_oversize, declared_calls = asyncio.run(run(
+        [],
+        headers=[(b"content-length", b"9")],
+    ))
+
+    assert below_limit[0]["status"] == 200
+    assert at_limit[0]["status"] == 200
+    assert above_limit[0]["status"] == 413
+    assert b"evaluation_request_too_large" in above_limit[1]["body"]
+    assert whitespace_heavy[0]["status"] == 413
+    assert calls == 2
+    assert unrelated_endpoint[0]["status"] == 200
+    assert declared_oversize[0]["status"] == 413
+    assert declared_calls == 0
+
+
+def test_evaluation_request_limit_passes_disconnect_without_false_413():
+    from app.main import EvaluationRequestSizeLimitMiddleware
+
+    received = []
+    sent = []
+
+    async def terminal_app(_scope, receive, send):
+        received.append(await receive())
+        received.append(await receive())
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"disconnected"})
+
+    messages = [
+        {"type": "http.request", "body": b"1234", "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+
+    async def receive():
+        return messages.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    async def run():
+        middleware = EvaluationRequestSizeLimitMiddleware(terminal_app, max_bytes=8)
+        await asyncio.wait_for(
+            middleware(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/api/evaluation/run",
+                    "headers": [],
+                },
+                receive,
+                send,
+            ),
+            timeout=1,
+        )
+
+    asyncio.run(run())
+
+    assert received[0]["type"] == "http.request"
+    assert received[1]["type"] == "http.disconnect"
+    assert sent[0]["status"] == 200
+    assert all(message.get("status") != 413 for message in sent)
+
+
+def test_evaluation_request_size_limit_middleware_is_registered():
+    from app.main import (
+        MAX_EVALUATION_REQUEST_BYTES,
+        EvaluationRequestSizeLimitMiddleware,
+        app,
+    )
+
+    assert any(
+        middleware.cls is EvaluationRequestSizeLimitMiddleware
+        and middleware.kwargs["max_bytes"] == MAX_EVALUATION_REQUEST_BYTES
+        for middleware in app.user_middleware
+    )
+
+
+def test_evaluation_request_limit_runs_through_full_app_middleware_stack(
+    api_client, monkeypatch
+):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+    from app import evaluation
+
+    calls = []
+
+    def fake_run(dataset, chunks=None, owner_id=None, dataset_version=None):
+        calls.append((dataset, chunks, owner_id, dataset_version))
+        return {
+            "metrics": {"methodology": "middleware-integration"},
+            "results": [],
+        }
+
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    normal = client.post("/api/evaluation/run", json={
+        "dataset_id": "middleware-integration",
+        "version": "1.0",
+        "schema_version": 1,
+        "chunks": [],
+        "examples": [{"question": "Does the normal request reach the route?"}],
+    })
+    assert normal.status_code == 200
+    assert len(calls) == 1
+
+    oversized = client.post(
+        "/api/evaluation/run",
+        content=b" " * (main.MAX_EVALUATION_REQUEST_BYTES + 1),
+        headers={"content-type": "application/json"},
+    )
+    assert oversized.status_code == 413
+    assert oversized.json()["detail"]["code"] == "evaluation_request_too_large"
+    assert len(calls) == 1
+
+    def invoke_chunked(body_chunks):
+        async def run_asgi_request():
+            messages = [
+                {
+                    "type": "http.request",
+                    "body": body,
+                    "more_body": index < len(body_chunks) - 1,
+                }
+                for index, body in enumerate(body_chunks)
+            ]
+            sent = []
+
+            async def receive():
+                if messages:
+                    return messages.pop(0)
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                sent.append(message)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/evaluation/run",
+                "raw_path": b"/api/evaluation/run",
+                "query_string": b"",
+                "root_path": "",
+                "headers": [
+                    (b"host", b"testserver"),
+                    (b"content-type", b"application/json"),
+                    (b"transfer-encoding", b"chunked"),
+                ],
+                "client": ("testclient", 50000),
+                "server": ("testserver", 80),
+                "state": {},
+            }
+            assert all(name != b"content-length" for name, _ in scope["headers"])
+            await asyncio.wait_for(main.app(scope, receive, send), timeout=15)
+            status = next(
+                message["status"]
+                for message in sent
+                if message["type"] == "http.response.start"
+            )
+            response_body = b"".join(
+                message.get("body", b"")
+                for message in sent
+                if message["type"] == "http.response.body"
+            )
+            return status, response_body
+
+        return asyncio.run(run_asgi_request())
+
+    chunked_payload = json.dumps({
+        "dataset_id": "chunked-middleware-integration",
+        "version": "1.0",
+        "schema_version": 1,
+        "chunks": [],
+        "examples": [{"question": "Does a chunked request reach the route?"}],
+    }).encode("utf-8")
+    chunked_below_limit = invoke_chunked([
+        chunked_payload[: len(chunked_payload) // 2],
+        chunked_payload[len(chunked_payload) // 2 :],
+    ])
+    assert chunked_below_limit[0] == 200
+    assert len(calls) == 2
+
+    max_bytes = main.MAX_EVALUATION_REQUEST_BYTES
+    chunked_oversized = invoke_chunked([
+        b" " * (max_bytes // 2),
+        b" " * (max_bytes - max_bytes // 2 + 1),
+    ])
+    assert chunked_oversized[0] == 413, chunked_oversized[1]
+    assert json.loads(chunked_oversized[1])["detail"]["code"] == "evaluation_request_too_large"
+    assert len(calls) == 2
+
+
 def test_storage_outage_does_not_report_retry_source_as_missing_or_delete_record(
     api_client, monkeypatch
 ):
@@ -2154,8 +2397,22 @@ def test_api_rate_limit_returns_retryable_error(api_client, monkeypatch):
 
 
 def test_golden_dataset_and_human_evaluation_are_persisted(api_client):
-    client, _session_factory, _engine, _main, _auth, _providers = api_client
+    client, session_factory, _engine, _main, _auth, _providers = api_client
     assert client.post("/api/evaluation/run-golden").status_code == 422
+    with session_factory() as db:
+        db.add(Document(
+            id="claim-812",
+            owner_id=None,
+            filename="claim-812.txt",
+        ))
+        db.add(DocumentChunk(
+            id="claim-812-chunk-0",
+            document_id="claim-812",
+            owner_id=None,
+            chunk_index=0,
+            text="Claim CLM-812 is linked to Policy POL-812.",
+        ))
+        db.commit()
     saved = client.post("/api/evaluation/golden", json=[{
         "question": "Which claim appears in the source?",
         "expected_answer": "CLM-812",
@@ -2186,7 +2443,7 @@ def test_golden_dataset_and_human_evaluation_are_persisted(api_client):
     assert run.json()["metrics"]["dataset_version"] == "saved-examples/fixture-v1"
     assert run.json()["metrics"]["extraction_entity_f1"] == 1
     assert run.json()["metrics"]["relationship_f1"] == 1
-    assert run.json()["metrics"]["retrieval_precision_at_k"] == 0
+    assert run.json()["metrics"]["retrieval_precision_at_k"] == 0.2
     feedback = client.post("/api/evaluation/human", json={
         "evaluation_run_id": run.json()["id"],
         "relevance": 4,
@@ -2195,6 +2452,112 @@ def test_golden_dataset_and_human_evaluation_are_persisted(api_client):
     })
     assert feedback.status_code == 201
     assert client.get("/api/evaluation/human").json()[0]["faithfulness"] == 3
+
+
+def test_saved_golden_dataset_rejects_conflicting_relevance_references(api_client):
+    client, session_factory, _engine, _main, _auth, _providers = api_client
+    with session_factory() as db:
+        db.add_all([
+            Document(
+                id="saved-relevance-doc-a",
+                owner_id=None,
+                filename="doc-a.txt",
+            ),
+            Document(
+                id="saved-relevance-doc-b",
+                owner_id=None,
+                filename="doc-b.txt",
+            ),
+            DocumentChunk(
+                id="saved-relevance-chunk-a",
+                document_id="saved-relevance-doc-a",
+                owner_id=None,
+                chunk_index=0,
+                text="Document A source content.",
+            ),
+            DocumentChunk(
+                id="saved-relevance-chunk-b",
+                document_id="saved-relevance-doc-b",
+                owner_id=None,
+                chunk_index=0,
+                text="Document B source content.",
+            ),
+        ])
+        db.commit()
+
+    saved = client.post("/api/evaluation/golden", json=[{
+        "question": "Which source is relevant?",
+        "relevant_document_ids": ["saved-relevance-doc-a"],
+        "relevant_chunk_ids": ["saved-relevance-chunk-b"],
+        "dataset_version": "saved-reference-v1",
+    }])
+    assert saved.status_code == 201
+
+    run = client.post("/api/evaluation/run-golden")
+
+    assert run.status_code == 422
+    assert run.json()["detail"]["code"] == "invalid_dataset"
+    assert any(
+        "outside its relevant documents" in error["msg"]
+        for error in run.json()["detail"]["errors"]
+    )
+    with session_factory() as db:
+        assert db.scalar(select(EvaluationRun)) is None
+
+
+def test_saved_golden_dataset_cannot_resolve_another_users_chunk(
+    api_client, monkeypatch
+):
+    client, session_factory, _engine, main, auth, _providers = api_client
+    owner_headers = _register_authenticated_user(
+        client, monkeypatch, main, auth, "saved-dataset-owner@example.test"
+    )
+    _register_authenticated_user(
+        client, monkeypatch, main, auth, "saved-dataset-other@example.test"
+    )
+    with session_factory() as db:
+        other_user = db.scalar(select(User).where(
+            User.email == "saved-dataset-other@example.test"
+        ))
+        db.add(Document(
+            id="other-owner-document",
+            owner_id=other_user.id,
+            filename="other-owner.txt",
+        ))
+        db.add(DocumentChunk(
+            id="other-owner-chunk",
+            document_id="other-owner-document",
+            owner_id=other_user.id,
+            chunk_index=0,
+            text="Private other-owner source content.",
+        ))
+        db.commit()
+
+    saved = client.post(
+        "/api/evaluation/golden",
+        headers=owner_headers,
+        json=[{
+            "question": "What does the referenced source contain?",
+            "relevant_chunk_ids": ["other-owner-chunk"],
+            "dataset_version": "owner-scope-v1",
+        }],
+    )
+    assert saved.status_code == 201
+
+    import app.evaluation as evaluation
+    calls = []
+    monkeypatch.setattr(
+        evaluation,
+        "run_evaluation",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    run = client.post("/api/evaluation/run-golden", headers=owner_headers)
+
+    assert run.status_code == 422
+    assert run.json()["detail"]["code"] == "invalid_dataset"
+    assert calls == []
+    with session_factory() as db:
+        assert db.scalar(select(EvaluationRun)) is None
 
 
 def test_human_evaluation_validates_run_ownership_and_allows_null_run(
@@ -2267,6 +2630,92 @@ def test_human_evaluation_validates_run_ownership_and_allows_null_run(
         assert {item.evaluator_user_id for item in stored} == {owner_id}
 
 
+def test_versioned_evaluation_api_uses_shared_schema_and_ignores_client_owner_id(
+    api_client, monkeypatch
+):
+    client, _session_factory, _engine, _main, _auth, _providers = api_client
+    import app.evaluation as evaluation
+
+    observed = {}
+
+    def fake_run(dataset, chunks=None, owner_id=None, dataset_version=None):
+        observed.update(
+            dataset=dataset,
+            chunks=chunks,
+            owner_id=owner_id,
+            dataset_version=dataset_version,
+        )
+        return {
+            "metrics": {
+                "methodology": "schema-test",
+                "dataset_version": dataset_version,
+            },
+            "results": [],
+        }
+
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    response = client.post("/api/evaluation/run", json={
+        "dataset_id": "claims-regression",
+        "version": "2.0.0",
+        "schema_version": 1,
+        "chunks": [{
+            "id": "claim-814-chunk-0",
+            "document_id": "claim-814",
+            "filename": "claim-814.txt",
+            "chunk_index": 0,
+            "text": "Claim CLM-814 is active.",
+            "owner_id": "client-selected-owner",
+        }],
+        "examples": [{
+            "question": "Which claim is active?",
+            "relevant_document_ids": ["claim-814"],
+            "relevant_chunk_ids": ["claim-814-chunk-0"],
+        }],
+    })
+
+    assert response.status_code == 200
+    assert observed["chunks"][0]["id"] == "claim-814-chunk-0"
+    assert "owner_id" not in observed["chunks"][0]
+    assert observed["dataset_version"] == "claims-regression@2.0.0"
+    assert response.json()["metrics"]["dataset_version"] == "claims-regression@2.0.0"
+
+
+def test_evaluation_api_rejects_mixed_legacy_and_versioned_payloads(api_client):
+    client, _session_factory, _engine, _main, _auth, _providers = api_client
+    response = client.post("/api/evaluation/run", json={
+        "dataset": [{"question": "Legacy question?"}],
+        "dataset_version": "legacy-v1",
+        "dataset_id": "versioned-dataset",
+        "version": "1.0.0",
+        "schema_version": 1,
+        "chunks": [],
+        "examples": [{"question": "Versioned question?"}],
+    })
+
+    assert response.status_code == 422
+    assert "Do not mix legacy and versioned" in str(response.json()["detail"])
+
+
+def test_evaluation_api_rejects_invalid_internal_references(api_client):
+    client, _session_factory, _engine, _main, _auth, _providers = api_client
+    response = client.post("/api/evaluation/run", json={
+        "dataset_id": "claims-regression",
+        "version": "1.0.0",
+        "schema_version": 1,
+        "chunks": [],
+        "examples": [{
+            "question": "Which claim is active?",
+            "relevant_chunk_ids": ["missing-chunk"],
+        }],
+    })
+
+    assert response.status_code == 422
+    assert any(
+        "references chunk IDs" in error["msg"]
+        for error in response.json()["detail"]
+    )
+
+
 def test_evaluation_api_accepts_versioned_chunks_and_extraction_labels(api_client):
     client, _session_factory, _engine, _main, _auth, _providers = api_client
     response = client.post("/api/evaluation/run", json={
@@ -2313,11 +2762,137 @@ def test_evaluation_labels_unavailable_ground_truth_metrics_as_null():
     assert "not semantic correctness" in result["metrics"]["methodology"]
 
 
+def test_list_based_evaluation_validates_and_runs_with_explicit_corpus(monkeypatch):
+    import app.evaluation as evaluation
+
+    chunks = [{
+        "id": "list-chunk-1",
+        "document_id": "list-document-1",
+        "filename": "list-source.txt",
+        "chunk_index": 0,
+        "text": "Claim CLM-901 is active.",
+    }]
+    monkeypatch.setattr(
+        evaluation.retriever,
+        "search",
+        lambda *_args, **_kwargs: [{**chunks[0], "score": 1.0}],
+    )
+    result = evaluation.run_evaluation(
+        [{
+            "question": "What is the claim status?",
+            "relevant_document_ids": ["list-document-1"],
+            "relevant_chunk_ids": ["list-chunk-1"],
+        }],
+        chunks=chunks,
+        use_provider=False,
+    )
+
+    assert result["results"][0]["retrieval_relevance_level"] == "chunk"
+    assert result["metrics"]["retrieval_precision_at_k"] == 0.2
+
+
+@pytest.mark.parametrize(
+    ("example", "message"),
+    [
+        (
+            {
+                "question": "Which source is relevant?",
+                "relevant_document_ids": ["list-document-1"],
+                "relevant_chunk_ids": ["list-chunk-2"],
+            },
+            "outside its relevant documents",
+        ),
+        (
+            {
+                "question": "Which source is relevant?",
+                "relevant_chunk_ids": ["missing-list-chunk"],
+            },
+            "references chunk IDs",
+        ),
+    ],
+)
+def test_list_based_evaluation_rejects_invalid_references_before_generation(
+    monkeypatch, example, message
+):
+    import app.evaluation as evaluation
+
+    chunks = [
+        {
+            "id": "list-chunk-1",
+            "document_id": "list-document-1",
+            "text": "Claim CLM-901 is active.",
+        },
+        {
+            "id": "list-chunk-2",
+            "document_id": "list-document-2",
+            "text": "Claim CLM-902 is closed.",
+        },
+    ]
+    provider_calls = []
+    monkeypatch.setattr(
+        evaluation,
+        "generate_answer",
+        lambda *_args, **_kwargs: provider_calls.append(True),
+    )
+
+    with pytest.raises(ValueError, match=message):
+        evaluation.run_evaluation([example], chunks=chunks)
+
+    assert provider_calls == []
+
+
+def test_list_based_evaluation_enforces_aggregate_size_before_generation(
+    monkeypatch
+):
+    import app.evaluation as evaluation
+    import app.models as models
+
+    monkeypatch.setattr(models, "MAX_GOLDEN_DATASET_BYTES", 100)
+    provider_calls = []
+    monkeypatch.setattr(
+        evaluation,
+        "generate_answer",
+        lambda *_args, **_kwargs: provider_calls.append(True),
+    )
+
+    with pytest.raises(ValueError, match="maximum serialized size"):
+        evaluation.run_evaluation(
+            [{"question": "Which source is relevant?"}],
+            chunks=[{
+                "id": "large-list-chunk",
+                "document_id": "large-list-document",
+                "text": "x" * 200,
+            }],
+        )
+
+    assert provider_calls == []
+
+
+def test_list_based_evaluation_rejects_references_without_a_corpus(monkeypatch):
+    import app.evaluation as evaluation
+
+    provider_calls = []
+    monkeypatch.setattr(
+        evaluation,
+        "generate_answer",
+        lambda *_args, **_kwargs: provider_calls.append(True),
+    )
+
+    with pytest.raises(ValueError, match="references document IDs"):
+        evaluation.run_evaluation([{
+            "question": "Which document is relevant?",
+            "relevant_document_ids": ["missing-list-document"],
+        }])
+
+    assert provider_calls == []
+
+
 def test_evaluation_known_outcomes_separate_matching_retrieval_and_semantics(monkeypatch):
     import app.evaluation as evaluation
 
     dataset = json.loads((Path(__file__).parent / "fixtures" / "evaluation_known_outcomes.json").read_text())
     chunks = [{
+        "id": "chunk-doc-812",
         "document_id": "doc-812",
         "filename": "claims.txt",
         "chunk_index": 0,
@@ -2326,7 +2901,7 @@ def test_evaluation_known_outcomes_separate_matching_retrieval_and_semantics(mon
     monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: chunks)
     monkeypatch.setattr(evaluation, "generate_answer", lambda *_args, **_kwargs: ("Claim CLM-812", "fixture"))
 
-    result = evaluation.run_evaluation(dataset)
+    result = evaluation.run_evaluation(dataset, chunks=chunks)
     metrics = result["metrics"]
     assert metrics["keyword_precision"] == 1
     assert metrics["keyword_recall"] == 1

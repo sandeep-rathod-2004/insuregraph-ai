@@ -14,7 +14,12 @@ from .llm import (
     local_answer,
 )
 from .knowledge_graph import extract_entities
-from .models import EvaluationExample
+from .models import (
+    MAX_GOLDEN_DATASET_BYTES,
+    EvaluationChunk,
+    EvaluationExample,
+    VersionedGoldenDataset,
+)
 from .providers import provider
 from .retrieval import retriever
 
@@ -100,17 +105,37 @@ def _dataset_parts(
     dataset_version: str | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, str]:
     if isinstance(dataset, dict):
-        examples = dataset.get("examples")
-        if not isinstance(examples, list):
-            raise ValueError("A versioned dataset must contain an examples list.")
-        corpus = dataset.get("chunks")
-        if corpus is not None and not isinstance(corpus, list):
-            raise ValueError("Versioned dataset chunks must be a list.")
-        version = dataset_version or (
-            f"{dataset.get('dataset_id', 'golden')}@{dataset.get('version', 'unversioned')}"
-        )
-        return examples, chunks if chunks is not None else corpus, version
-    return dataset, chunks, dataset_version or "unversioned"
+        payload = dict(dataset)
+        if chunks is not None:
+            payload["chunks"] = chunks
+        validated = VersionedGoldenDataset.model_validate(payload)
+        examples = [item.model_dump() for item in validated.examples]
+        corpus = [item.model_dump() for item in validated.chunks]
+        version = dataset_version or f"{validated.dataset_id}@{validated.version}"
+        return examples, corpus, version
+    if not isinstance(dataset, list):
+        raise ValueError("Evaluation dataset must be a versioned object or a list of examples.")
+
+    validated_examples = [EvaluationExample.model_validate(item) for item in dataset]
+    validated_chunks = (
+        [EvaluationChunk.model_validate(item) for item in chunks]
+        if chunks is not None
+        else []
+    )
+    VersionedGoldenDataset.validate_dataset_parts(
+        validated_chunks,
+        validated_examples,
+    )
+    normalized_chunks = (
+        [item.model_dump() for item in validated_chunks]
+        if chunks is not None
+        else None
+    )
+    return (
+        [item.model_dump() for item in validated_examples],
+        normalized_chunks,
+        dataset_version or "unversioned",
+    )
 
 
 def run_evaluation(
@@ -449,22 +474,12 @@ def run_evaluation(
 
 
 def load_versioned_dataset(path: str | Path) -> dict[str, Any]:
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError("Golden dataset must be a versioned JSON object.")
-    if not payload.get("dataset_id") or not payload.get("version"):
-        raise ValueError("Golden dataset requires dataset_id and version.")
-    if payload.get("schema_version") != 1:
-        raise ValueError("Unsupported golden dataset schema_version.")
-    examples = payload.get("examples")
-    if not isinstance(examples, list) or not examples:
-        raise ValueError("Golden dataset must contain at least one example.")
-    for example in examples:
-        EvaluationExample.model_validate(example)
-    chunks = payload.get("chunks")
-    if not isinstance(chunks, list) or not chunks:
-        raise ValueError("Golden dataset must contain a non-empty chunks list.")
-    return payload
+    dataset_path = Path(path)
+    if dataset_path.stat().st_size > MAX_GOLDEN_DATASET_BYTES:
+        raise ValueError("Golden dataset exceeds the maximum serialized size.")
+    payload = json.loads(dataset_path.read_text(encoding="utf-8"))
+    validated = VersionedGoldenDataset.model_validate(payload)
+    return validated.model_dump(mode="json")
 
 
 def main() -> None:
