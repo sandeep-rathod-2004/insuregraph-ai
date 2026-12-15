@@ -159,6 +159,7 @@ def run_evaluation(
     semantic_similarities, lexical_faithfulness, lexical_relevance = [], [], []
     judge_faithfulness, judge_relevance, judge_methods = [], [], []
     extraction_statuses = []
+    extraction_label_statuses = []
     provider_extraction_statuses = []
     generation_modes = []
     semantic_labeled_answers = 0
@@ -269,12 +270,13 @@ def run_evaluation(
                 predicted_entities = {
                     _entity_key(entity) for entity in extraction_result["entities"]
                 }
-                extraction_entity_p, extraction_entity_r, extraction_entity_f = prf(
-                    expected_entities, predicted_entities
-                )
-                extraction_entity_precision.append(extraction_entity_p)
-                extraction_entity_recall.append(extraction_entity_r)
-                extraction_entity_f1.append(extraction_entity_f)
+                if expected_entities:
+                    extraction_entity_p, extraction_entity_r, extraction_entity_f = prf(
+                        expected_entities, predicted_entities
+                    )
+                    extraction_entity_precision.append(extraction_entity_p)
+                    extraction_entity_recall.append(extraction_entity_r)
+                    extraction_entity_f1.append(extraction_entity_f)
 
                 expected_relationships = {
                     _relationship_key(relation) for relation in item["expected_relationships"]
@@ -282,14 +284,21 @@ def run_evaluation(
                 predicted_relationships = {
                     _relationship_key(relation) for relation in extraction_result["relationships"]
                 }
-                relationship_p, relationship_r, relationship_f = prf(
-                    expected_relationships, predicted_relationships
+                if expected_relationships:
+                    relationship_p, relationship_r, relationship_f = prf(
+                        expected_relationships, predicted_relationships
+                    )
+                    relationship_precision.append(relationship_p)
+                    relationship_recall.append(relationship_r)
+                    relationship_f1.append(relationship_f)
+                extraction_label_statuses.append(
+                    "labeled"
+                    if expected_entities or expected_relationships
+                    else "not_labeled"
                 )
-                relationship_precision.append(relationship_p)
-                relationship_recall.append(relationship_r)
-                relationship_f1.append(relationship_f)
                 extraction_statuses.append(extraction_result["metadata"]["extraction_mode"])
             else:
+                extraction_label_statuses.append("no_source_context")
                 extraction_statuses.append("no_source_context")
                 provider_extraction_statuses.append("no_source_context")
 
@@ -416,12 +425,18 @@ def run_evaluation(
         status for status in extraction_statuses
         if status.startswith("heuristic") or status.endswith("_structured")
     ]
-    extraction_status = (
-        "not_requested" if not extraction_statuses
-        else "no_source_context" if not processed_extractions
-        else "partially_calculated" if len(processed_extractions) < len(extraction_statuses)
-        else "calculated"
-    )
+    if not extraction_statuses:
+        extraction_status = "not_requested"
+    elif not processed_extractions:
+        extraction_status = "no_source_context"
+    elif len(processed_extractions) < len(extraction_statuses):
+        extraction_status = "partially_calculated"
+    elif "not_labeled" in extraction_label_statuses and "labeled" in extraction_label_statuses:
+        extraction_status = "partially_calculated"
+    elif "not_labeled" in extraction_label_statuses:
+        extraction_status = "not_labeled"
+    else:
+        extraction_status = "calculated"
     judge_method = (
         "LLM judging was skipped because paid-provider opt-in was not supplied."
         if not use_provider

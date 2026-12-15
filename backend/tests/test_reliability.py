@@ -3241,7 +3241,7 @@ def test_semantic_similarity_reports_missing_generated_answer(monkeypatch):
     assert result["metrics"]["metric_categories"]["semantic_similarity"]["status"] == "no_generated_answers"
 
 
-def test_extraction_fallback_after_provider_error_is_marked_calculated(monkeypatch):
+def test_extraction_fallback_without_ground_truth_is_not_labeled(monkeypatch):
     import app.evaluation as evaluation
 
     monkeypatch.setattr(type(evaluation.provider), "configured", property(lambda _self: True))
@@ -3266,8 +3266,310 @@ def test_extraction_fallback_after_provider_error_is_marked_calculated(monkeypat
         "extraction_text": "No recognized facts.",
         "evaluate_extraction": True,
     }], use_provider=True)
+    assert result["metrics"]["extraction_entity_precision"] is None
+    assert result["metrics"]["extraction_entity_recall"] is None
+    assert result["metrics"]["extraction_entity_f1"] is None
+    assert result["metrics"]["relationship_precision"] is None
+    assert result["metrics"]["relationship_recall"] is None
+    assert result["metrics"]["relationship_f1"] is None
+    assert result["metrics"]["metric_categories"]["extraction"]["status"] == "not_labeled"
+
+
+@pytest.mark.parametrize(
+    ("expected_entities", "expected_relationships", "predicted_entities", "predicted_relationships", "expected_metrics"),
+    [
+        (
+            [{"name": "CLM-1", "type": "CLAIM"}],
+            [],
+            [],
+            [],
+            {
+                "extraction_entity_precision": 0,
+                "extraction_entity_recall": 0,
+                "extraction_entity_f1": 0,
+                "relationship_precision": None,
+                "relationship_recall": None,
+                "relationship_f1": None,
+            },
+        ),
+        (
+            [],
+            [{"source": "CLM-1", "relation": "LINKED_TO", "target": "POL-1"}],
+            [{"name": "CLM-1", "type": "CLAIM"}],
+            [{"source": "CLM-1", "relation": "LINKED_TO", "target": "POL-1"}],
+            {
+                "extraction_entity_precision": None,
+                "extraction_entity_recall": None,
+                "extraction_entity_f1": None,
+                "relationship_precision": 1,
+                "relationship_recall": 1,
+                "relationship_f1": 1,
+            },
+        ),
+        (
+            [],
+            [{"source": "CLM-1", "relation": "LINKED_TO", "target": "POL-1"}],
+            [],
+            [],
+            {
+                "extraction_entity_precision": None,
+                "extraction_entity_recall": None,
+                "extraction_entity_f1": None,
+                "relationship_precision": 0,
+                "relationship_recall": 0,
+                "relationship_f1": 0,
+            },
+        ),
+        (
+            [{"name": "CLM-1", "type": "CLAIM"}],
+            [{"source": "CLM-1", "relation": "LINKED_TO", "target": "POL-1"}],
+            [{"name": "CLM-1", "type": "CLAIM"}],
+            [{"source": "CLM-1", "relation": "LINKED_TO", "target": "POL-1"}],
+            {
+                "extraction_entity_precision": 1,
+                "extraction_entity_recall": 1,
+                "extraction_entity_f1": 1,
+                "relationship_precision": 1,
+                "relationship_recall": 1,
+                "relationship_f1": 1,
+            },
+        ),
+        (
+            [
+                {"name": "CLM-1", "type": "CLAIM"},
+                {"name": "POL-1", "type": "POLICY"},
+            ],
+            [
+                {"source": "CLM-1", "relation": "LINKED_TO", "target": "POL-1"},
+                {"source": "CLM-1", "relation": "LINKED_TO", "target": "POL-2"},
+            ],
+            [
+                {"name": "CLM-1", "type": "CLAIM"},
+                {"name": "OTHER", "type": "OTHER"},
+            ],
+            [
+                {"source": "CLM-1", "relation": "LINKED_TO", "target": "POL-1"},
+                {"source": "CLM-1", "relation": "LINKED_TO", "target": "OTHER"},
+            ],
+            {
+                "extraction_entity_precision": 0.5,
+                "extraction_entity_recall": 0.5,
+                "extraction_entity_f1": 0.5,
+                "relationship_precision": 0.5,
+                "relationship_recall": 0.5,
+                "relationship_f1": 0.5,
+            },
+        ),
+    ],
+)
+def test_extraction_metrics_require_applicable_ground_truth(
+    monkeypatch,
+    expected_entities,
+    expected_relationships,
+    predicted_entities,
+    predicted_relationships,
+    expected_metrics,
+):
+    import app.evaluation as evaluation
+
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        evaluation,
+        "generate_structured_extract",
+        lambda *_args, **_kwargs: {
+            "entities": predicted_entities,
+            "relationships": predicted_relationships,
+            "metadata": {"extraction_mode": "heuristic"},
+        },
+    )
+
+    result = evaluation.run_evaluation([{
+        "question": "What is in this document?",
+        "expected_extracted_entities": expected_entities,
+        "expected_relationships": expected_relationships,
+        "extraction_text": "Source text.",
+        "evaluate_extraction": True,
+    }])
+
+    for metric, value in expected_metrics.items():
+        assert result["metrics"][metric] == value
+
+
+def test_extraction_aggregation_excludes_unlabeled_examples(monkeypatch):
+    import app.evaluation as evaluation
+
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
+    predictions = iter([
+        {
+            "entities": [{"name": "UNLABELED", "type": "OTHER"}],
+            "relationships": [{
+                "source": "UNLABELED",
+                "relation": "LINKED_TO",
+                "target": "OTHER",
+            }],
+            "metadata": {"extraction_mode": "heuristic"},
+        },
+        {
+            "entities": [{"name": "CLM-1", "type": "CLAIM"}],
+            "relationships": [{
+                "source": "CLM-1",
+                "relation": "LINKED_TO",
+                "target": "POL-1",
+            }],
+            "metadata": {"extraction_mode": "heuristic"},
+        },
+    ])
+    monkeypatch.setattr(
+        evaluation,
+        "generate_structured_extract",
+        lambda *_args, **_kwargs: next(predictions),
+    )
+
+    result = evaluation.run_evaluation([
+        {
+            "question": "What is in the unlabeled source?",
+            "extraction_text": "Unlabeled source.",
+            "evaluate_extraction": True,
+        },
+        {
+            "question": "What is in the labeled source?",
+            "expected_extracted_entities": [{"name": "CLM-1", "type": "CLAIM"}],
+            "expected_relationships": [{
+                "source": "CLM-1",
+                "relation": "LINKED_TO",
+                "target": "POL-1",
+            }],
+            "extraction_text": "Labeled source.",
+            "evaluate_extraction": True,
+        },
+    ])
+
+    assert result["metrics"]["extraction_entity_precision"] == 1
+    assert result["metrics"]["extraction_entity_recall"] == 1
     assert result["metrics"]["extraction_entity_f1"] == 1
-    assert result["metrics"]["metric_categories"]["extraction"]["status"] == "calculated"
+    assert result["metrics"]["relationship_precision"] == 1
+    assert result["metrics"]["relationship_recall"] == 1
+    assert result["metrics"]["relationship_f1"] == 1
+    assert result["metrics"]["metric_categories"]["extraction"]["status"] == "partially_calculated"
+
+
+@pytest.mark.parametrize(
+    ("examples", "predictions", "expected_status"),
+    [
+        (
+            [
+                {
+                    "question": "What is in source A?",
+                    "evaluate_extraction": True,
+                },
+                {
+                    "question": "What is in source B?",
+                    "evaluate_extraction": True,
+                },
+            ],
+            [],
+            "no_source_context",
+        ),
+        (
+            [
+                {
+                    "question": "What is in source A?",
+                    "evaluate_extraction": True,
+                },
+                {
+                    "question": "What is in source B?",
+                    "extraction_text": "Source B.",
+                    "evaluate_extraction": True,
+                },
+            ],
+            [{
+                "entities": [],
+                "relationships": [],
+                "metadata": {"extraction_mode": "heuristic"},
+            }],
+            "partially_calculated",
+        ),
+        (
+            [
+                {
+                    "question": "What is in source A?",
+                    "evaluate_extraction": True,
+                },
+                {
+                    "question": "What is in source B?",
+                    "expected_extracted_entities": [{"name": "CLM-1", "type": "CLAIM"}],
+                    "extraction_text": "Source B.",
+                    "evaluate_extraction": True,
+                },
+            ],
+            [{
+                "entities": [{"name": "CLM-1", "type": "CLAIM"}],
+                "relationships": [],
+                "metadata": {"extraction_mode": "heuristic"},
+            }],
+            "partially_calculated",
+        ),
+        (
+            [
+                {
+                    "question": "What is in source A?",
+                    "extraction_text": "Source A.",
+                    "evaluate_extraction": True,
+                },
+                {
+                    "question": "What is in source B?",
+                    "expected_extracted_entities": [{"name": "CLM-1", "type": "CLAIM"}],
+                    "extraction_text": "Source B.",
+                    "evaluate_extraction": True,
+                },
+            ],
+            [
+                {
+                    "entities": [],
+                    "relationships": [],
+                    "metadata": {"extraction_mode": "heuristic"},
+                },
+                {
+                    "entities": [{"name": "CLM-1", "type": "CLAIM"}],
+                    "relationships": [],
+                    "metadata": {"extraction_mode": "heuristic"},
+                },
+            ],
+            "partially_calculated",
+        ),
+    ],
+)
+def test_extraction_status_classification(
+    monkeypatch,
+    examples,
+    predictions,
+    expected_status,
+):
+    import app.evaluation as evaluation
+
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
+    prediction_iter = iter(predictions)
+    monkeypatch.setattr(
+        evaluation,
+        "generate_structured_extract",
+        lambda *_args, **_kwargs: next(prediction_iter),
+    )
+
+    result = evaluation.run_evaluation(examples)
+
+    assert result["metrics"]["metric_categories"]["extraction"]["status"] == expected_status
+
+
+def test_extraction_status_is_not_requested_when_extraction_is_not_requested(monkeypatch):
+    import app.evaluation as evaluation
+
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
+
+    result = evaluation.run_evaluation([{
+        "question": "What is in this document?",
+    }])
+
+    assert result["metrics"]["metric_categories"]["extraction"]["status"] == "not_requested"
 
 
 def test_evaluation_counts_gemini_structured_extraction(monkeypatch):
@@ -3293,6 +3595,12 @@ def test_evaluation_counts_gemini_structured_extraction(monkeypatch):
 
     result = evaluation.run_evaluation([{
         "question": "What is in this document?",
+        "expected_extracted_entities": [{"name": "CLM-1", "type": "CLAIM"}],
+        "expected_relationships": [{
+            "source": "CLM-1",
+            "relation": "LINKED_TO",
+            "target": "POL-1",
+        }],
         "extraction_text": "No recognized facts.",
         "evaluate_extraction": True,
     }], use_provider=True)
