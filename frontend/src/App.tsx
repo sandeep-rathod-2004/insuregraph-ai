@@ -11,6 +11,9 @@ import {
 const API = (import.meta.env.VITE_API_URL || "http://localhost:8000") + "/api";
 const AUTH_EXPIRED_EVENT = "insuregraph:auth-expired";
 const HEALTH_CHECK_TIMEOUT_MS = 8_000;
+const HEALTH_RETRY_DELAY_MS = 1_000;
+const HEALTH_RETRY_TIMEOUT_MS = 20_000;
+const HEALTH_CHECK_TIMEOUT_MESSAGE = "The backend health check timed out. Check your connection and retry.";
 const AUTH_VERIFICATION_TIMEOUT_MS = 10_000;
 const ACCESS_TOKEN_KEY = "insuregraph.access_token";
 const SELECTED_CONVERSATION_KEY = "insuregraph.selected_conversation";
@@ -266,8 +269,8 @@ function withRequestTimeout<T>(
   request: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
   timeoutMessage: string,
+  controller = new AbortController(),
 ): Promise<T> {
-  const controller = new AbortController();
   let timeoutId: ReturnType<typeof window.setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
     timeoutId = window.setTimeout(() => {
@@ -304,6 +307,9 @@ export default function App() {
   const verifiedSessionEpoch = useRef<number | null>(null);
   const initializationRequest = useRef<{ epoch: number; promise: Promise<boolean> } | null>(null);
   const healthCheckSequence = useRef(0);
+  const healthCheckInFlight = useRef<Promise<void> | null>(null);
+  const healthAbortController = useRef<AbortController | null>(null);
+  const healthRetryTimer = useRef<ReturnType<typeof window.setTimeout> | null>(null);
   const dashboardRequest = useRef<{ epoch: number; promise: Promise<void> } | null>(null);
   const initializationStarted = useRef(false);
   const selectedConversationIdRef = useRef<string | null>(
@@ -633,7 +639,18 @@ export default function App() {
     };
   }, [tab, authenticated]);
 
-  async function checkBackendHealth(): Promise<void> {
+  function clearHealthRetryTimer(): void {
+    if (healthRetryTimer.current !== null) {
+      window.clearTimeout(healthRetryTimer.current);
+      healthRetryTimer.current = null;
+    }
+  }
+
+  async function performBackendHealthCheck(
+    timeoutMs: number,
+    allowAutomaticRetry: boolean,
+    controller: AbortController,
+  ): Promise<void> {
     const sequence = ++healthCheckSequence.current;
     healthRef.current = { ...healthRef.current, status: "checking" };
     setHealth(healthRef.current);
@@ -643,7 +660,7 @@ export default function App() {
         const response = await apiFetch("/health", { signal });
         const data = await response.json().catch(() => ({}));
         return { ok: response.ok, data };
-      }, HEALTH_CHECK_TIMEOUT_MS, "The backend health check timed out. Check your connection and retry.");
+      }, timeoutMs, HEALTH_CHECK_TIMEOUT_MESSAGE, controller);
       if (sequence !== healthCheckSequence.current) return;
 
       const nextHealth = {
@@ -680,7 +697,52 @@ export default function App() {
       setHealthError(error instanceof Error
         ? error.message
         : "The backend health check failed. Check your connection and retry.");
+      if (
+        allowAutomaticRetry
+        && error instanceof Error
+        && error.message === HEALTH_CHECK_TIMEOUT_MESSAGE
+      ) {
+        healthRetryTimer.current = window.setTimeout(() => {
+          healthRetryTimer.current = null;
+          void checkBackendHealth({ timeoutMs: HEALTH_RETRY_TIMEOUT_MS });
+        }, HEALTH_RETRY_DELAY_MS);
+      }
+    } finally {
+      if (healthAbortController.current === controller) {
+        healthAbortController.current = null;
+      }
     }
+  }
+
+  function checkBackendHealth(
+    options: {
+      timeoutMs?: number;
+      allowAutomaticRetry?: boolean;
+      supersede?: boolean;
+    } = {},
+  ): Promise<void> {
+    clearHealthRetryTimer();
+    if (options.supersede) {
+      healthAbortController.current?.abort();
+      healthAbortController.current = null;
+      healthCheckInFlight.current = null;
+    }
+    if (healthCheckInFlight.current) return healthCheckInFlight.current;
+
+    const controller = new AbortController();
+    healthAbortController.current = controller;
+    const request = performBackendHealthCheck(
+      options.timeoutMs ?? HEALTH_CHECK_TIMEOUT_MS,
+      options.allowAutomaticRetry ?? false,
+      controller,
+    );
+    const trackedRequest = request.finally(() => {
+      if (healthCheckInFlight.current === trackedRequest) {
+        healthCheckInFlight.current = null;
+      }
+    });
+    healthCheckInFlight.current = trackedRequest;
+    return trackedRequest;
   }
 
   async function performInitialization(epoch: number): Promise<boolean> {
@@ -869,7 +931,14 @@ export default function App() {
   }
 
   useEffect(() => {
-    void checkBackendHealth();
+    void checkBackendHealth({ allowAutomaticRetry: true });
+    return () => {
+      clearHealthRetryTimer();
+      healthAbortController.current?.abort();
+      healthAbortController.current = null;
+      healthCheckInFlight.current = null;
+      healthCheckSequence.current += 1;
+    };
   }, []);
 
   useEffect(() => {
@@ -1403,9 +1472,9 @@ export default function App() {
         checking={authState === "checking"}
         onRetry={() => {
           void initializeSession();
-          void checkBackendHealth();
+          void checkBackendHealth({ supersede: true });
         }}
-        onRetryConnection={() => { void checkBackendHealth(); }}
+        onRetryConnection={() => { void checkBackendHealth({ supersede: true }); }}
       />
     );
   }
@@ -1443,7 +1512,7 @@ export default function App() {
           <div><span className="eyebrow">DOCUMENT INTELLIGENCE</span><h1>{tab}</h1></div>
           <div className="topbar-actions">
             <button className="secondary-button" onClick={signOut} aria-label="Sign out"><LogOut size={16} /> Sign out</button>
-            <button className="secondary-button" onClick={() => { void checkBackendHealth(); void refresh(); }} aria-label="Refresh workspace"><RefreshCw size={16} /> Refresh</button>
+            <button className="secondary-button" onClick={() => { void checkBackendHealth({ supersede: true }); void refresh(); }} aria-label="Refresh workspace"><RefreshCw size={16} /> Refresh</button>
           </div>
         </header>
 

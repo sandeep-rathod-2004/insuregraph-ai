@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import App, { AssistantErrorBoundary } from "./App";
 import vercelConfig from "../vercel.json";
 
@@ -1210,6 +1211,386 @@ describe("InsureGraph workspace", () => {
 
     expect(screen.getByRole("alert").textContent).toContain("health check timed out");
     expect(screen.getByRole("button", { name: "Retry connection" })).toBeTruthy();
+  });
+
+  it("uses a successful initial health check without scheduling a retry", async () => {
+    sessionStorage.clear();
+    vi.useFakeTimers();
+    let healthCalls = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        return Promise.resolve(response({
+          status: "ok",
+          auth_required: true,
+          processing_ready: true,
+        }));
+      }
+      return Promise.resolve(response({}));
+    }));
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(healthCalls).toBe(1);
+  });
+
+  it("automatically retries once after the initial health timeout succeeds", async () => {
+    sessionStorage.clear();
+    vi.useFakeTimers();
+    let healthCalls = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        return healthCalls === 1
+          ? new Promise(() => {})
+          : Promise.resolve(response({
+            status: "ok",
+            auth_required: true,
+            processing_ready: true,
+          }));
+      }
+      return Promise.resolve(response({}));
+    }));
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
+    });
+    expect(screen.getByRole("alert").textContent).toContain("health check timed out");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    expect(healthCalls).toBe(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows unavailable state after both initial and automatic health attempts fail", async () => {
+    sessionStorage.clear();
+    vi.useFakeTimers();
+    let healthCalls = 0;
+    let retrySignal!: AbortSignal;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        if (healthCalls === 2) retrySignal = init?.signal as AbortSignal;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(response({}));
+    }));
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(19_999);
+    });
+
+    expect(healthCalls).toBe(2);
+    expect(retrySignal.aborted).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(retrySignal.aborted).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("health check timed out");
+    expect(healthCalls).toBe(2);
+  });
+
+  it("manual retry supersedes a scheduled automatic health retry", async () => {
+    sessionStorage.clear();
+    vi.useFakeTimers();
+    let healthCalls = 0;
+    let initialSignal!: AbortSignal;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        if (healthCalls === 1) initialSignal = init?.signal as AbortSignal;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(response({}));
+    }));
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
+    });
+    expect(initialSignal.aborted).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(healthCalls).toBe(2);
+  });
+
+  it("manual refresh supersedes an active initial health request", async () => {
+    vi.useFakeTimers();
+    let healthCalls = 0;
+    let initialSignal!: AbortSignal;
+    let resolveInitialHealth!: (value: ReturnType<typeof response>) => void;
+    const initialHealth = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveInitialHealth = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        if (healthCalls === 1) {
+          initialSignal = init?.signal as AbortSignal;
+          return initialHealth;
+        }
+        return Promise.resolve(response({
+          status: "ok",
+          auth_required: true,
+          processing_ready: true,
+        }));
+      }
+      if (url.endsWith("/api/llm/status")) {
+        return Promise.resolve(response({
+          provider: "gemini",
+          status: "configured",
+          auth_required: true,
+        }));
+      }
+      if (url.endsWith("/api/documents")) return Promise.resolve(response([]));
+      if (url.endsWith("/api/graph")) return Promise.resolve(response({ nodes: [], edges: [] }));
+      if (url.endsWith("/api/evaluation/metrics")) return Promise.resolve(response({}));
+      return Promise.resolve(response({}));
+    }));
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh workspace" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(initialSignal.aborted).toBe(true);
+    expect(healthCalls).toBe(2);
+    expect(screen.getByText("Backend connected")).toBeTruthy();
+
+    await act(async () => {
+      resolveInitialHealth(response({
+        status: "unavailable",
+        auth_required: true,
+        processing_ready: false,
+      }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Backend connected")).toBeTruthy();
+  });
+
+  it("gives a manual refresh request its own timeout", async () => {
+    vi.useFakeTimers();
+    let healthCalls = 0;
+    let latestSignal!: AbortSignal;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        latestSignal = init?.signal as AbortSignal;
+        return new Promise(() => {});
+      }
+      if (url.endsWith("/api/llm/status")) {
+        return Promise.resolve(response({
+          provider: "gemini",
+          status: "configured",
+          auth_required: true,
+        }));
+      }
+      if (url.endsWith("/api/documents")) return Promise.resolve(response([]));
+      if (url.endsWith("/api/graph")) return Promise.resolve(response({ nodes: [], edges: [] }));
+      if (url.endsWith("/api/evaluation/metrics")) return Promise.resolve(response({}));
+      return Promise.resolve(response({}));
+    }));
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh workspace" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
+    });
+
+    expect(healthCalls).toBe(2);
+    expect(latestSignal.aborted).toBe(true);
+    expect(screen.getByText("Backend unavailable")).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(healthCalls).toBe(2);
+  });
+
+  it("does not let a stale health response overwrite a newer successful result", async () => {
+    vi.useFakeTimers();
+    let healthCalls = 0;
+    let resolveInitialHealth!: (value: ReturnType<typeof response>) => void;
+    const initialHealth = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveInitialHealth = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        return healthCalls === 1
+          ? initialHealth
+          : Promise.resolve(response({
+            status: "ok",
+            auth_required: true,
+            processing_ready: true,
+          }));
+      }
+      if (url.endsWith("/api/llm/status")) {
+        return Promise.resolve(response({
+          provider: "gemini",
+          status: "configured",
+          auth_required: true,
+        }));
+      }
+      if (url.endsWith("/api/documents")) return Promise.resolve(response([]));
+      if (url.endsWith("/api/graph")) return Promise.resolve(response({ nodes: [], edges: [] }));
+      if (url.endsWith("/api/evaluation/metrics")) return Promise.resolve(response({}));
+      return Promise.resolve(response({}));
+    }));
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
+    });
+    expect(screen.getByText("Backend unavailable")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh workspace" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("Backend connected")).toBeTruthy();
+
+    await act(async () => {
+      resolveInitialHealth(response({
+        status: "ok",
+        auth_required: true,
+        processing_ready: true,
+      }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Backend connected")).toBeTruthy();
+    expect(healthCalls).toBe(2);
+  });
+
+  it("cancels a pending automatic health retry on component cleanup", async () => {
+    sessionStorage.clear();
+    vi.useFakeTimers();
+    let healthCalls = 0;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(response({}));
+    }));
+
+    const { unmount } = render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
+    });
+    unmount();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(healthCalls).toBe(1);
+  });
+
+  it("aborts an active health request on component cleanup", async () => {
+    vi.useFakeTimers();
+    let healthSignal!: AbortSignal;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthSignal = init?.signal as AbortSignal;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(response({}));
+    }));
+
+    const { unmount } = render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    unmount();
+
+    expect(healthSignal.aborted).toBe(true);
+  });
+
+  it("starts a valid health request after StrictMode effect replay", async () => {
+    vi.useFakeTimers();
+    let healthCalls = 0;
+    let initialSignal!: AbortSignal;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) {
+        healthCalls += 1;
+        if (healthCalls === 1) {
+          initialSignal = init?.signal as AbortSignal;
+          return new Promise(() => {});
+        }
+        return Promise.resolve(response({
+          status: "ok",
+          auth_required: true,
+          processing_ready: true,
+        }));
+      }
+      if (url.endsWith("/api/llm/status")) {
+        return Promise.resolve(response({
+          provider: "gemini",
+          status: "configured",
+          auth_required: true,
+        }));
+      }
+      if (url.endsWith("/api/documents")) return Promise.resolve(response([]));
+      if (url.endsWith("/api/graph")) return Promise.resolve(response({ nodes: [], edges: [] }));
+      if (url.endsWith("/api/evaluation/metrics")) return Promise.resolve(response({}));
+      return Promise.resolve(response({}));
+    }));
+
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(healthCalls).toBe(2);
+    expect(initialSignal.aborted).toBe(true);
+    expect(screen.getByText("Backend connected")).toBeTruthy();
   });
 
   it("returns to the login form when session verification times out", async () => {
