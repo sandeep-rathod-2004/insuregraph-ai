@@ -143,9 +143,12 @@ def run_evaluation(
     chunks: list[dict[str, Any]] | None = None,
     owner_id: str | None = None,
     dataset_version: str | None = None,
-    use_provider: bool = True,
+    use_provider: bool = False,
 ) -> dict[str, Any]:
+    if type(use_provider) is not bool:
+        raise ValueError("use_provider must be a boolean opt-in.")
     examples, chunks, dataset_version = _dataset_parts(dataset, chunks, dataset_version)
+    provider_configured = provider.configured
     rows = []
     keyword_precision, keyword_recall, keyword_f1 = [], [], []
     answer_entity_precision, answer_entity_recall, answer_entity_f1 = [], [], []
@@ -156,6 +159,8 @@ def run_evaluation(
     semantic_similarities, lexical_faithfulness, lexical_relevance = [], [], []
     judge_faithfulness, judge_relevance, judge_methods = [], [], []
     extraction_statuses = []
+    provider_extraction_statuses = []
+    generation_modes = []
     semantic_labeled_answers = 0
 
     for raw_item in examples:
@@ -182,6 +187,7 @@ def run_evaluation(
                 and float(chunk.get("score", 1.0)) >= item["min_score"]
             ])
             generation_mode = "local_extractive_provider_disabled"
+        generation_modes.append(generation_mode)
 
         expected_terms = tokens(" ".join(item["expected_keywords"]))
         answer_terms = tokens(answer)
@@ -227,8 +233,36 @@ def run_evaluation(
                     source_text,
                     "evaluation-source.txt",
                     source_chunks=retrieved,
-                    use_provider=use_provider,
+                    use_provider=use_provider and provider_configured,
                 )
+                extraction_mode = extraction_result["metadata"]["extraction_mode"]
+                if not use_provider:
+                    provider_extraction_statuses.append(
+                        "skipped_opt_in_required_local_heuristic_used"
+                    )
+                    extraction_result["metadata"]["provider_stage_status"] = (
+                        "skipped_opt_in_required_local_heuristic_used"
+                    )
+                elif not provider_configured:
+                    extraction_mode = "heuristic_provider_not_configured"
+                    extraction_result["metadata"]["extraction_mode"] = extraction_mode
+                    provider_extraction_statuses.append("not_configured")
+                    extraction_result["metadata"]["provider_stage_status"] = (
+                        "not_configured_local_heuristic_used"
+                    )
+                elif extraction_mode.endswith("_structured"):
+                    provider_extraction_statuses.append("completed")
+                    extraction_result["metadata"]["provider_stage_status"] = "completed"
+                elif extraction_mode == "heuristic_provider_error":
+                    provider_extraction_statuses.append("provider_error_local_fallback")
+                    extraction_result["metadata"]["provider_stage_status"] = (
+                        "provider_error_local_heuristic_fallback"
+                    )
+                else:
+                    provider_extraction_statuses.append("local_fallback")
+                    extraction_result["metadata"]["provider_stage_status"] = (
+                        "local_heuristic_fallback"
+                    )
                 expected_entities = {
                     _entity_key(entity) for entity in item["expected_extracted_entities"]
                 }
@@ -257,6 +291,7 @@ def run_evaluation(
                 extraction_statuses.append(extraction_result["metadata"]["extraction_mode"])
             else:
                 extraction_statuses.append("no_source_context")
+                provider_extraction_statuses.append("no_source_context")
 
         expected_answer = item["expected_answer"]
         semantic_labeled_answers += int(bool(expected_answer.strip()))
@@ -288,14 +323,22 @@ def run_evaluation(
         if similarity is not None:
             semantic_similarities.append(similarity)
 
-        if use_provider:
+        if use_provider and provider_configured:
             judge = judge_answer(item["question"], answer, context)
+        elif use_provider:
+            judge = {
+                "score": None,
+                "faithfulness_score": None,
+                "relevance_score": None,
+                "reason": "LLM judge is not configured; no provider request was made.",
+                "method": "not_configured",
+            }
         else:
             judge = {
                 "score": None,
                 "faithfulness_score": None,
                 "relevance_score": None,
-                "reason": "LLM judge was not run in offline evaluation mode.",
+                "reason": "LLM judging was skipped because paid-provider opt-in was not supplied.",
                 "method": "not_run",
             }
         judge_methods.append(judge["method"])
@@ -355,7 +398,7 @@ def run_evaluation(
     judge_status = (
         "calculated" if judge_faithfulness or judge_relevance
         else "not_run" if not use_provider
-        else "not_configured" if not provider.configured
+        else "not_configured" if not provider_configured
         else "unavailable"
     )
     if retriever.model is None:
@@ -378,6 +421,13 @@ def run_evaluation(
         else "no_source_context" if not processed_extractions
         else "partially_calculated" if len(processed_extractions) < len(extraction_statuses)
         else "calculated"
+    )
+    judge_method = (
+        "LLM judging was skipped because paid-provider opt-in was not supplied."
+        if not use_provider
+        else "LLM judge unavailable because the selected provider is not configured."
+        if not provider_configured
+        else "Advisory 1-5 faithfulness and relevance rubric; excluded from exact/retrieval aggregates."
     )
     entity_precision_mean = _mean(answer_entity_precision)
     entity_recall_mean = _mean(answer_entity_recall)
@@ -414,6 +464,14 @@ def run_evaluation(
         "answer_relevance_token_overlap_heuristic": _mean(lexical_relevance),
         "llm_judge_faithfulness": _mean(judge_faithfulness),
         "llm_judge_relevance": _mean(judge_relevance),
+        "provider_execution": {
+            "opted_in": use_provider,
+            "provider_configured": provider_configured,
+            "answer_generation_modes": sorted(set(generation_modes)),
+            "structured_extraction_statuses": sorted(set(provider_extraction_statuses))
+            if provider_extraction_statuses else ["not_requested"],
+            "llm_judge_status": judge_status,
+        },
         "methodology": (
             "Keyword and answer-entity scores use exact set overlap after tokenization or "
             "the regex extractor; these are lexical heuristics, not semantic correctness. "
@@ -451,11 +509,11 @@ def run_evaluation(
             },
             "faithfulness_and_answer_relevance": {
                 "status": judge_status,
-                "method": "Separate advisory LLM-judge scores; not included as ground truth.",
+                "method": judge_method,
             },
             "llm_as_a_judge": {
                 "status": judge_status,
-                "method": "Advisory 1-5 faithfulness and relevance rubric; excluded from exact/retrieval aggregates.",
+                "method": judge_method,
             },
             "human_reviewed_ground_truth": {
                 "status": "separate",

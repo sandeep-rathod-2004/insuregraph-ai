@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 from pydantic import ValidationError
@@ -172,6 +173,35 @@ def test_cli_rejects_oversized_files_before_json_parsing(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="maximum serialized size"):
         load_versioned_dataset(path)
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_provider_opt_in"),
+    [
+        ([], False),
+        (["--allow-provider"], True),
+    ],
+)
+def test_cli_provider_usage_requires_explicit_flag(
+    monkeypatch, capsys, extra_args, expected_provider_opt_in
+):
+    calls = []
+    monkeypatch.setattr(
+        evaluation,
+        "load_versioned_dataset",
+        lambda _path: {"dataset_id": "cli-test", "version": "1.0.0"},
+    )
+    monkeypatch.setattr(
+        evaluation,
+        "run_evaluation",
+        lambda _dataset, use_provider: calls.append(use_provider) or {"metrics": {}},
+    )
+    monkeypatch.setattr(sys, "argv", ["insuregraph-evaluate", *extra_args])
+
+    evaluation.main()
+
+    assert calls == [expected_provider_opt_in]
+    capsys.readouterr()
 
 
 def test_client_chunk_owner_id_is_excluded_from_normalized_data():

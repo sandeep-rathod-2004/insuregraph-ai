@@ -359,6 +359,7 @@ export default function App() {
   const [evaluationHistory, setEvaluationHistory] = useState<EvaluationHistoryRun[]>([]);
   const [evaluationHistoryLoading, setEvaluationHistoryLoading] = useState(false);
   const [evaluationHistoryError, setEvaluationHistoryError] = useState("");
+  const [providerOptIn, setProviderOptIn] = useState(false);
   const [goldenExamples, setGoldenExamples] = useState<any[]>([]);
   const [providerStatus, setProviderStatus] = useState<any>(null);
   const [authEmail, setAuthEmail] = useState("");
@@ -624,6 +625,7 @@ export default function App() {
   }
 
   useEffect(() => {
+    setProviderOptIn(false);
     if (tab !== "Evaluation" || !authenticated) return;
     void loadEvaluationHistory();
     return () => {
@@ -1197,6 +1199,7 @@ export default function App() {
   }
 
   async function runEvaluation() {
+    const allowProvider = providerOptIn;
     setBusy(true);
     try {
       const parsed = JSON.parse(datasetText);
@@ -1207,7 +1210,10 @@ export default function App() {
         : `${parsed.dataset_id || "golden"}@${parsed.version || "unversioned"}`;
       const result = await api("/evaluation/run", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(allowProvider ? { "X-Evaluation-Provider-Opt-In": "true" } : {})
+        },
         body: JSON.stringify({
           dataset,
           dataset_version: datasetVersion,
@@ -1219,6 +1225,7 @@ export default function App() {
     } catch (error) {
       showNotice(error instanceof SyntaxError ? "Golden dataset JSON is invalid." : error instanceof Error ? error.message : "Evaluation failed.");
     } finally {
+      setProviderOptIn(false);
       setBusy(false);
     }
   }
@@ -1244,15 +1251,20 @@ export default function App() {
   }
 
   async function runSavedEvaluation() {
+    const allowProvider = providerOptIn;
     setBusy(true);
     try {
-      const result = await api("/evaluation/run-golden", { method: "POST" });
+      const result = await api("/evaluation/run-golden", {
+        method: "POST",
+        headers: allowProvider ? { "X-Evaluation-Provider-Opt-In": "true" } : {}
+      });
       setEvalData(result);
       setEvaluationMetrics(result.metrics);
       void loadEvaluationHistory();
     } catch (error) {
       showNotice(error instanceof Error ? error.message : "Evaluation failed.");
     } finally {
+      setProviderOptIn(false);
       setBusy(false);
     }
   }
@@ -1739,8 +1751,49 @@ export default function App() {
           <div className="panel">
             <SectionTitle title="LLM evaluation laboratory" subtitle="Metrics are calculated only from submitted datasets and retrieved results" />
             <div className="eval-banner"><BrainCircuit size={28} /><div><h3>Evaluate with evidence</h3><p>Precision, recall and F1 are set-overlap measures, not proof of semantic correctness.</p></div></div>
+            <label className="evaluation-provider-opt-in">
+              <input
+                type="checkbox"
+                checked={providerOptIn}
+                disabled={busy}
+                onChange={(event) => setProviderOptIn(event.target.checked)}
+              />
+              <span>
+                <strong>Allow configured paid LLM providers for the next run</strong>
+                <small>Off by default. When enabled, answer generation, requested extraction, and judging may incur provider costs. Offline metrics and local processing remain available.</small>
+              </span>
+            </label>
             <button className="primary-button" disabled={busy} onClick={runEvaluation}>{busy ? "Evaluating…" : "Run golden dataset"}</button>
             <button className="secondary-button saved-evaluation" disabled={busy || goldenExamples.length === 0} onClick={runSavedEvaluation}>Run saved examples ({goldenExamples.length})</button>
+            {activeEvaluationMetrics?.provider_execution && (
+              <section className="evaluation-status provider-execution-status">
+                <h3>Provider execution status</h3>
+                <p>
+                  {!activeEvaluationMetrics.provider_execution.opted_in
+                    ? "No provider opt-in was supplied; provider-dependent calls were skipped."
+                    : activeEvaluationMetrics.provider_execution.provider_configured
+                    ? "Provider opt-in was supplied for this run."
+                    : "Provider opt-in was supplied, but no provider is configured; local processing was used where available."}
+                </p>
+                <dl>
+                  <div>
+                    <dt>Answer generation</dt>
+                    <dd>{(activeEvaluationMetrics.provider_execution.answer_generation_modes || [])
+                      .map((mode: string) => mode.replace(/_/g, " ")).join(", ") || "not reported"}</dd>
+                  </div>
+                  <div>
+                    <dt>Structured extraction provider</dt>
+                    <dd>{(activeEvaluationMetrics.provider_execution.structured_extraction_statuses || [])
+                      .map((status: string) => status.replace(/_/g, " ")).join(", ") || "not reported"}</dd>
+                  </div>
+                  <div>
+                    <dt>LLM judge</dt>
+                    <dd>{String(activeEvaluationMetrics.provider_execution.llm_judge_status || "not reported")
+                      .replace(/_/g, " ")}</dd>
+                  </div>
+                </dl>
+              </section>
+            )}
             {activeEvaluationMetrics?.metric_categories &&
               <section className="evaluation-status">
                 <h3>Calculated metric groups</h3>

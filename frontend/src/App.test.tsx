@@ -15,6 +15,7 @@ function installEvaluationHistoryApi(
   historyHandler: (requestNumber: number) => ReturnType<typeof response> | Promise<ReturnType<typeof response>>,
 ) {
   const historyCalls: Array<{ url: string; init?: RequestInit }> = [];
+  const evaluationCalls: Array<{ url: string; init?: RequestInit }> = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/api/health")) return response({
@@ -42,11 +43,31 @@ function installEvaluationHistoryApi(
       (url.endsWith("/api/evaluation/run") || url.endsWith("/api/evaluation/run-golden"))
       && init?.method === "POST"
     ) {
-      return response({ metrics: { precision: 0.75, recall: 0.5, f1: 0.6 }, results: [] });
+      evaluationCalls.push({ url, init });
+      const optedIn = new Headers(init?.headers).get("X-Evaluation-Provider-Opt-In") === "true";
+      return response({
+        metrics: {
+          precision: 0.75,
+          recall: 0.5,
+          f1: 0.6,
+          provider_execution: {
+            opted_in: optedIn,
+            provider_configured: true,
+            answer_generation_modes: [
+              optedIn ? "mock_provider_answer" : "local_extractive_provider_disabled"
+            ],
+            structured_extraction_statuses: [
+              optedIn ? "completed" : "skipped_opt_in_required_local_heuristic_used"
+            ],
+            llm_judge_status: optedIn ? "calculated" : "not_run"
+          }
+        },
+        results: []
+      });
     }
     return response({});
   }));
-  return historyCalls;
+  return { historyCalls, evaluationCalls };
 }
 
 function stubObjectUrls() {
@@ -941,7 +962,7 @@ describe("InsureGraph workspace", () => {
   });
 
   it("loads authenticated history records and displays only returned supported metrics", async () => {
-    const historyCalls = installEvaluationHistoryApi(() => response([
+    const { historyCalls } = installEvaluationHistoryApi(() => response([
       {
         id: "history-latest",
         metrics: {
@@ -1000,7 +1021,7 @@ describe("InsureGraph workspace", () => {
   });
 
   it("shows empty and error states and allows retrying a failed history request", async () => {
-    const historyCalls = installEvaluationHistoryApi((requestNumber) =>
+    const { historyCalls } = installEvaluationHistoryApi((requestNumber) =>
       requestNumber === 1
         ? response({ detail: "History endpoint unavailable." }, false, 503)
         : response([])
@@ -1015,7 +1036,7 @@ describe("InsureGraph workspace", () => {
   });
 
   it("refreshes history after both successful evaluation flows", async () => {
-    const historyCalls = installEvaluationHistoryApi((requestNumber) => {
+    const { historyCalls } = installEvaluationHistoryApi((requestNumber) => {
       if (requestNumber === 1) return response([]);
       const currentRun = {
         id: requestNumber === 2 ? "golden-run" : "saved-run",
@@ -1046,6 +1067,31 @@ describe("InsureGraph workspace", () => {
     fireEvent.click(savedRunButton);
     expect(await screen.findByText("saved_run_method")).toBeTruthy();
     expect(historyCalls).toHaveLength(3);
+  });
+
+  it("only sends provider opt-in after an explicit one-run checkbox selection", async () => {
+    const { evaluationCalls } = installEvaluationHistoryApi(() => response([]));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Evaluation" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Run golden dataset" }));
+    await screen.findByRole("button", { name: "Run golden dataset" });
+    expect(new Headers(evaluationCalls[0].init?.headers).get("X-Evaluation-Provider-Opt-In"))
+      .toBeNull();
+    expect(screen.getByText(/No provider opt-in was supplied/)).toBeTruthy();
+
+    const optIn = screen.getByRole("checkbox", {
+      name: /Allow configured paid LLM providers for the next run/
+    }) as HTMLInputElement;
+    fireEvent.click(optIn);
+    expect(optIn.checked).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Run saved examples (1)" }));
+    await waitFor(() => expect(evaluationCalls).toHaveLength(2));
+    expect(new Headers(evaluationCalls[1].init?.headers).get("X-Evaluation-Provider-Opt-In"))
+      .toBe("true");
+    expect(screen.getByText("Provider opt-in was supplied for this run.")).toBeTruthy();
+    await waitFor(() => expect(optIn.checked).toBe(false));
   });
 
   it("returns an expired-token session to the public authentication screen", async () => {

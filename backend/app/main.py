@@ -7,11 +7,12 @@ import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 from uuid import uuid4
 
 import networkx as nx
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
@@ -297,7 +298,7 @@ app.add_middleware(
     allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Evaluation-Provider-Opt-In"],
 )
 
 
@@ -1196,11 +1197,21 @@ def graph_query(req: GraphQuery, user: User | None = Depends(current_user), db: 
     return traverse(req.entity, req.depth, req.algorithm, graph=scoped_graph)
 
 
+def _evaluation_provider_opt_in(
+    value: Literal["true", "false"] = Header(
+        default="false",
+        alias="X-Evaluation-Provider-Opt-In",
+    ),
+) -> bool:
+    return value == "true"
+
+
 @app.post("/api/evaluation/run")
 def evaluation(
     req: EvaluationRequest | VersionedGoldenDataset,
     user: User | None = Depends(current_user),
     db: Session = Depends(get_db),
+    provider_opt_in: bool = Depends(_evaluation_provider_opt_in),
 ):
     from .evaluation import run_evaluation
 
@@ -1239,6 +1250,7 @@ def evaluation(
             run_evaluation,
             dataset_version=result_dataset_version,
             dataset_chunks=run_chunks,
+            use_provider=provider_opt_in,
         )
     except ValidationError as exc:
         errors = [
@@ -1260,6 +1272,7 @@ def _run_and_store_evaluation(
     evaluator,
     dataset_version: str,
     dataset_chunks: list[dict] | None = None,
+    use_provider: bool = False,
 ):
     all_chunks = (
         dataset_chunks
@@ -1271,6 +1284,7 @@ def _run_and_store_evaluation(
         chunks=all_chunks,
         owner_id=None if dataset_chunks is not None else (user.id if user else None),
         dataset_version=dataset_version,
+        use_provider=use_provider,
     )
     record = EvaluationRun(
         id=str(uuid4()), owner_id=user.id if user else None,
@@ -1284,7 +1298,11 @@ def _run_and_store_evaluation(
 
 
 @app.post("/api/evaluation/run-golden")
-def evaluate_saved_golden_dataset(user: User | None = Depends(current_user), db: Session = Depends(get_db)):
+def evaluate_saved_golden_dataset(
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+    provider_opt_in: bool = Depends(_evaluation_provider_opt_in),
+):
     from .evaluation import run_evaluation
 
     statement = select(GoldenExample).order_by(GoldenExample.created_at)
@@ -1328,6 +1346,7 @@ def evaluate_saved_golden_dataset(user: User | None = Depends(current_user), db:
             db,
             run_evaluation,
             dataset_version=f"saved-examples/{saved_version}",
+            use_provider=provider_opt_in,
         )
     except ValidationError as exc:
         errors = [
@@ -1455,15 +1474,36 @@ def list_human_evaluations(user: User | None = Depends(current_user), db: Sessio
 
 
 @app.post("/api/evaluation/judge")
-def judge(req: ChatRequest, user: User | None = Depends(current_user), db: Session = Depends(get_db)):
+def judge(
+    req: ChatRequest,
+    user: User | None = Depends(current_user),
+    db: Session = Depends(get_db),
+    provider_opt_in: bool = Depends(_evaluation_provider_opt_in),
+):
     chunks = chunks_for_owner(db, user.id if user else None, req.document_ids)
     chunks = retriever.search(req.question, req.top_k, chunks=chunks, document_ids=req.document_ids, owner_id=user.id if user else "public")
     try:
-        answer, mode = generate_answer(req.question, chunks, req.min_score)
+        answer, mode = generate_answer(
+            req.question,
+            chunks,
+            req.min_score,
+            use_provider=provider_opt_in,
+        )
     except ProviderError as exc:
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)})
     context = "\n".join(chunk["text"] for chunk in chunks)
-    return {"answer": answer, "judge": judge_answer(req.question, answer, context), "mode": mode}
+    judge_result = (
+        judge_answer(req.question, answer, context)
+        if provider_opt_in
+        else {
+            "score": None,
+            "faithfulness_score": None,
+            "relevance_score": None,
+            "reason": "LLM judging was skipped because paid-provider opt-in was not supplied.",
+            "method": "not_run",
+        }
+    )
+    return {"answer": answer, "judge": judge_result, "mode": mode}
 
 
 @app.post("/api/workflow/run")

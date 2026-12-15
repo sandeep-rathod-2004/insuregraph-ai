@@ -338,3 +338,12 @@ footer { display: flex; justify-content: space-between; padding: 22px 2px 4px; c
   .evaluation-history-header .secondary-button { align-self: flex-start; }
   .evaluation-history-error { align-items: flex-start; flex-direction: column; }
 }
+.evaluation-provider-opt-in { display: flex; align-items: flex-start; gap: 10px; margin: 18px 0 12px; padding: 12px; border: 1px solid #ecebf3; border-radius: 10px; background: #fcfcff; cursor: pointer; }
+.evaluation-provider-opt-in input { flex: 0 0 auto; margin: 2px 0 0; accent-color: #6b61d8; }
+.evaluation-provider-opt-in span { display: grid; gap: 4px; min-width: 0; }
+.evaluation-provider-opt-in strong { color: #45475e; font-size: 12px; }
+.evaluation-provider-opt-in small { color: #858999; font-size: 11px; line-height: 1.5; }
+.provider-execution-status dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin: 12px 0 0; }
+.provider-execution-status dl > div { min-width: 0; padding: 9px 10px; border-radius: 8px; background: #fcfcff; }
+.provider-execution-status dt { color: #858999; font-size: 10px; }
+.provider-execution-status dd { margin: 4px 0 0; color: #55596d; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }

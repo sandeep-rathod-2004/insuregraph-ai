@@ -1934,7 +1934,7 @@ def test_evaluation_request_limit_runs_through_full_app_middleware_stack(
 
     calls = []
 
-    def fake_run(dataset, chunks=None, owner_id=None, dataset_version=None):
+    def fake_run(dataset, chunks=None, owner_id=None, dataset_version=None, use_provider=False):
         calls.append((dataset, chunks, owner_id, dataset_version))
         return {
             "metrics": {"methodology": "middleware-integration"},
@@ -2396,6 +2396,113 @@ def test_api_rate_limit_returns_retryable_error(api_client, monkeypatch):
     assert limited.headers["retry-after"] == "60"
 
 
+def test_evaluation_api_defaults_off_and_validates_provider_opt_in(api_client, monkeypatch):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+    import app.evaluation as evaluation
+
+    provider_modes = []
+
+    def fake_evaluation(*_args, **kwargs):
+        provider_modes.append(kwargs["use_provider"])
+        return {"metrics": {"methodology": "test"}, "results": []}
+
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_evaluation)
+    versioned_dataset = {
+        "dataset_id": "provider-opt-in-test",
+        "version": "1.0",
+        "schema_version": 1,
+        "chunks": [],
+        "examples": [{"question": "What is in this source?"}],
+    }
+
+    default_run = client.post("/api/evaluation/run", json=versioned_dataset)
+    opted_in_run = client.post(
+        "/api/evaluation/run",
+        json=versioned_dataset,
+        headers={"X-Evaluation-Provider-Opt-In": "true"},
+    )
+    invalid_opt_in = client.post(
+        "/api/evaluation/run",
+        json=versioned_dataset,
+        headers={"X-Evaluation-Provider-Opt-In": "yes"},
+    )
+
+    assert default_run.status_code == 200
+    assert opted_in_run.status_code == 200
+    assert invalid_opt_in.status_code == 422
+    assert provider_modes == [False, True]
+
+    saved = client.post("/api/evaluation/golden", json=[{
+        "question": "What is in this source?",
+        "dataset_version": "provider-opt-in-saved-v1",
+    }])
+    assert saved.status_code == 201
+    default_saved_run = client.post("/api/evaluation/run-golden")
+    opted_in_saved_run = client.post(
+        "/api/evaluation/run-golden",
+        headers={"X-Evaluation-Provider-Opt-In": "true"},
+    )
+
+    assert default_saved_run.status_code == 200
+    assert opted_in_saved_run.status_code == 200
+    assert provider_modes == [False, True, False, True]
+
+    preflight = client.options(
+        "/api/evaluation/run",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-evaluation-provider-opt-in",
+        },
+    )
+    assert preflight.status_code == 200
+    assert "x-evaluation-provider-opt-in" in preflight.headers[
+        "access-control-allow-headers"
+    ].lower()
+
+
+def test_evaluation_judge_skips_provider_without_opt_in(api_client, monkeypatch):
+    client, _session_factory, _engine, main, _auth, _providers = api_client
+    answer_provider_modes = []
+    judge_calls = []
+
+    def fake_answer(*_args, use_provider, **_kwargs):
+        answer_provider_modes.append(use_provider)
+        return "A local answer.", (
+            "provider_answer" if use_provider else "local_extractive_provider_disabled"
+        )
+
+    def fake_judge(*_args, **_kwargs):
+        judge_calls.append(True)
+        return {
+            "score": 4,
+            "faithfulness_score": 4,
+            "relevance_score": 4,
+            "reason": "Mocked test result.",
+            "method": "mocked",
+        }
+
+    monkeypatch.setattr(main.retriever, "search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(main, "generate_answer", fake_answer)
+    monkeypatch.setattr(main, "judge_answer", fake_judge)
+    payload = {"question": "What is in this source?"}
+
+    offline = client.post("/api/evaluation/judge", json=payload)
+    opted_in = client.post(
+        "/api/evaluation/judge",
+        json=payload,
+        headers={"X-Evaluation-Provider-Opt-In": "true"},
+    )
+
+    assert offline.status_code == 200
+    assert offline.json()["judge"]["method"] == "not_run"
+    assert offline.json()["mode"] == "local_extractive_provider_disabled"
+    assert opted_in.status_code == 200
+    assert opted_in.json()["judge"]["method"] == "mocked"
+    assert answer_provider_modes == [False, True]
+    assert judge_calls == [True]
+
+
 def test_golden_dataset_and_human_evaluation_are_persisted(api_client):
     client, session_factory, _engine, _main, _auth, _providers = api_client
     assert client.post("/api/evaluation/run-golden").status_code == 422
@@ -2638,12 +2745,13 @@ def test_versioned_evaluation_api_uses_shared_schema_and_ignores_client_owner_id
 
     observed = {}
 
-    def fake_run(dataset, chunks=None, owner_id=None, dataset_version=None):
+    def fake_run(dataset, chunks=None, owner_id=None, dataset_version=None, use_provider=False):
         observed.update(
             dataset=dataset,
             chunks=chunks,
             owner_id=owner_id,
             dataset_version=dataset_version,
+            use_provider=use_provider,
         )
         return {
             "metrics": {
@@ -2677,6 +2785,7 @@ def test_versioned_evaluation_api_uses_shared_schema_and_ignores_client_owner_id
     assert observed["chunks"][0]["id"] == "claim-814-chunk-0"
     assert "owner_id" not in observed["chunks"][0]
     assert observed["dataset_version"] == "claims-regression@2.0.0"
+    assert observed["use_provider"] is False
     assert response.json()["metrics"]["dataset_version"] == "claims-regression@2.0.0"
 
 
@@ -2760,6 +2869,154 @@ def test_evaluation_labels_unavailable_ground_truth_metrics_as_null():
     assert result["metrics"]["retrieval_precision_at_5"] is None
     assert "heuristic" in result["metrics"]["methodology"]
     assert "not semantic correctness" in result["metrics"]["methodology"]
+
+
+def test_run_evaluation_is_provider_free_by_default_even_when_configured(monkeypatch):
+    import app.evaluation as evaluation
+
+    chunk = {
+        "id": "offline-chunk",
+        "document_id": "offline-document",
+        "filename": "offline.txt",
+        "chunk_index": 0,
+        "text": "Claim CLM-901 is active.",
+        "score": 1.0,
+    }
+
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("A paid provider helper was called without opt-in.")
+
+    monkeypatch.setattr(type(evaluation.provider), "configured", property(lambda _self: True))
+    monkeypatch.setattr(evaluation.provider, "answer", fail_if_called)
+    monkeypatch.setattr(evaluation.provider, "structured", fail_if_called)
+    monkeypatch.setattr(evaluation, "judge_answer", fail_if_called)
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [chunk])
+
+    result = evaluation.run_evaluation(
+        [{
+            "question": "What is the claim status?",
+            "expected_keywords": ["active"],
+            "extraction_text": "Claim CLM-901 is active.",
+            "evaluate_extraction": True,
+        }],
+        chunks=[{key: value for key, value in chunk.items() if key != "score"}],
+    )
+
+    execution = result["metrics"]["provider_execution"]
+    assert execution["opted_in"] is False
+    assert execution["provider_configured"] is True
+    assert execution["answer_generation_modes"] == ["local_extractive_provider_disabled"]
+    assert execution["structured_extraction_statuses"] == [
+        "skipped_opt_in_required_local_heuristic_used"
+    ]
+    assert execution["llm_judge_status"] == "not_run"
+    assert result["results"][0]["llm_judge"]["method"] == "not_run"
+    assert result["results"][0]["extraction"]["metadata"]["provider_stage_status"] == (
+        "skipped_opt_in_required_local_heuristic_used"
+    )
+
+
+def test_run_evaluation_explicit_opt_in_uses_provider_stages_without_live_calls(monkeypatch):
+    import app.evaluation as evaluation
+
+    chunk = {
+        "id": "opted-in-chunk",
+        "document_id": "opted-in-document",
+        "filename": "opted-in.txt",
+        "chunk_index": 0,
+        "text": "Claim CLM-902 is active.",
+        "score": 1.0,
+    }
+    stage_calls = []
+    monkeypatch.setattr(type(evaluation.provider), "configured", property(lambda _self: True))
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [chunk])
+
+    def fake_answer(*_args, use_provider, **_kwargs):
+        stage_calls.append(("answer", use_provider))
+        return "Claim CLM-902 is active.", "mock_provider_answer"
+
+    def fake_extract(*_args, use_provider, **_kwargs):
+        stage_calls.append(("extraction", use_provider))
+        return {
+            "entities": [],
+            "relationships": [],
+            "metadata": {"extraction_mode": "fixture_structured"},
+        }
+
+    def fake_judge(*_args, **_kwargs):
+        stage_calls.append(("judge", True))
+        return {
+            "score": 4,
+            "faithfulness_score": 4,
+            "relevance_score": 4,
+            "reason": "Mocked test result.",
+            "method": "mock_provider_judge",
+        }
+
+    monkeypatch.setattr(evaluation, "generate_answer", fake_answer)
+    monkeypatch.setattr(evaluation, "generate_structured_extract", fake_extract)
+    monkeypatch.setattr(evaluation, "judge_answer", fake_judge)
+
+    result = evaluation.run_evaluation(
+        [{
+            "question": "What is the claim status?",
+            "expected_keywords": ["active"],
+            "extraction_text": "Claim CLM-902 is active.",
+            "evaluate_extraction": True,
+        }],
+        chunks=[{key: value for key, value in chunk.items() if key != "score"}],
+        use_provider=True,
+    )
+
+    assert stage_calls == [("answer", True), ("extraction", True), ("judge", True)]
+    assert result["metrics"]["provider_execution"]["opted_in"] is True
+    assert result["metrics"]["provider_execution"]["structured_extraction_statuses"] == [
+        "completed"
+    ]
+    assert result["metrics"]["provider_execution"]["llm_judge_status"] == "calculated"
+
+
+def test_run_evaluation_with_provider_opt_in_but_unconfigured_provider_stays_local(monkeypatch):
+    import app.evaluation as evaluation
+
+    chunk = {
+        "id": "unconfigured-chunk",
+        "document_id": "unconfigured-document",
+        "filename": "unconfigured.txt",
+        "chunk_index": 0,
+        "text": "Claim CLM-903 is active.",
+        "score": 1.0,
+    }
+
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("A provider request was attempted while unconfigured.")
+
+    monkeypatch.setattr(type(evaluation.provider), "configured", property(lambda _self: False))
+    monkeypatch.setattr(evaluation.provider, "answer", fail_if_called)
+    monkeypatch.setattr(evaluation.provider, "structured", fail_if_called)
+    monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [chunk])
+
+    result = evaluation.run_evaluation(
+        [{
+            "question": "What is the claim status?",
+            "extraction_text": "Claim CLM-903 is active.",
+            "evaluate_extraction": True,
+        }],
+        chunks=[{key: value for key, value in chunk.items() if key != "score"}],
+        use_provider=True,
+    )
+
+    execution = result["metrics"]["provider_execution"]
+    assert execution["opted_in"] is True
+    assert execution["provider_configured"] is False
+    assert execution["answer_generation_modes"] == [
+        "local_extractive_provider_not_configured"
+    ]
+    assert execution["structured_extraction_statuses"] == ["not_configured"]
+    assert execution["llm_judge_status"] == "not_configured"
+    assert result["results"][0]["extraction"]["metadata"]["provider_stage_status"] == (
+        "not_configured_local_heuristic_used"
+    )
 
 
 def test_list_based_evaluation_validates_and_runs_with_explicit_corpus(monkeypatch):
@@ -2901,7 +3158,7 @@ def test_evaluation_known_outcomes_separate_matching_retrieval_and_semantics(mon
     monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: chunks)
     monkeypatch.setattr(evaluation, "generate_answer", lambda *_args, **_kwargs: ("Claim CLM-812", "fixture"))
 
-    result = evaluation.run_evaluation(dataset, chunks=chunks)
+    result = evaluation.run_evaluation(dataset, chunks=chunks, use_provider=True)
     metrics = result["metrics"]
     assert metrics["keyword_precision"] == 1
     assert metrics["keyword_recall"] == 1
@@ -2955,7 +3212,7 @@ def test_exact_match_normalizes_punctuation_and_excludes_empty_labels(monkeypatc
     result = evaluation.run_evaluation([
         {"question": "What is the policy?", "expected_answer": "Policy CLM-1"},
         {"question": "What is missing?", "expected_answer": ""},
-    ])
+    ], use_provider=True)
     assert result["results"][0]["exact_match"] == 1
     assert result["results"][1]["exact_match"] is None
     assert result["metrics"]["exact_match"] == 1
@@ -2977,7 +3234,8 @@ def test_semantic_similarity_reports_missing_generated_answer(monkeypatch):
         lambda *_args, **_kwargs: {"method": "not_configured", "faithfulness_score": None, "relevance_score": None},
     )
     result = evaluation.run_evaluation(
-        [{"question": "What is the policy?", "expected_answer": "Policy CLM-1"}]
+        [{"question": "What is the policy?", "expected_answer": "Policy CLM-1"}],
+        use_provider=True,
     )
     assert result["metrics"]["semantic_similarity"] is None
     assert result["metrics"]["metric_categories"]["semantic_similarity"]["status"] == "no_generated_answers"
@@ -2986,6 +3244,7 @@ def test_semantic_similarity_reports_missing_generated_answer(monkeypatch):
 def test_extraction_fallback_after_provider_error_is_marked_calculated(monkeypatch):
     import app.evaluation as evaluation
 
+    monkeypatch.setattr(type(evaluation.provider), "configured", property(lambda _self: True))
     monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(evaluation, "generate_answer", lambda *_args, **_kwargs: ("answer", "fixture"))
     monkeypatch.setattr(
@@ -3006,7 +3265,7 @@ def test_extraction_fallback_after_provider_error_is_marked_calculated(monkeypat
         "question": "What is in this document?",
         "extraction_text": "No recognized facts.",
         "evaluate_extraction": True,
-    }])
+    }], use_provider=True)
     assert result["metrics"]["extraction_entity_f1"] == 1
     assert result["metrics"]["metric_categories"]["extraction"]["status"] == "calculated"
 
@@ -3014,6 +3273,7 @@ def test_extraction_fallback_after_provider_error_is_marked_calculated(monkeypat
 def test_evaluation_counts_gemini_structured_extraction(monkeypatch):
     import app.evaluation as evaluation
 
+    monkeypatch.setattr(type(evaluation.provider), "configured", property(lambda _self: True))
     monkeypatch.setattr(evaluation.retriever, "search", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(evaluation, "generate_answer", lambda *_args, **_kwargs: ("answer", "fixture"))
     monkeypatch.setattr(
@@ -3035,7 +3295,7 @@ def test_evaluation_counts_gemini_structured_extraction(monkeypatch):
         "question": "What is in this document?",
         "extraction_text": "No recognized facts.",
         "evaluate_extraction": True,
-    }])
+    }], use_provider=True)
 
     assert result["metrics"]["metric_categories"]["extraction"]["status"] == "calculated"
 

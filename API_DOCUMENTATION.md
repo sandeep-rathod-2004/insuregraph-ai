@@ -96,6 +96,15 @@ checked against the current owner's stored chunks.
 - `POST /api/evaluation/human` and `GET /api/evaluation/human`
 - `POST /api/evaluation/judge` returns an advisory judge result or an explicit unavailable status.
 
+Provider-backed answer generation, structured extraction, and judging are
+disabled by default for evaluation API requests. To opt in for a single
+`POST /api/evaluation/run`, `POST /api/evaluation/run-golden`, or
+`POST /api/evaluation/judge` request, send
+`X-Evaluation-Provider-Opt-In: true`. The header accepts only `true` or `false`;
+omitting it is equivalent to `false`. With no opt-in, runs use local processing
+and report provider-dependent stages as skipped or not run. The CLI remains
+offline by default and requires `--allow-provider` to enable provider calls.
+
 The versioned envelope requires a dataset ID, version, integer `schema_version`
 of `1`, and 1–100 examples. It allows up to 500 chunks, including an empty
 chunk list when examples have no relevance references. Chunk IDs must be unique;
