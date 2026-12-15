@@ -11,6 +11,44 @@ function blobResponse(blob: Blob) {
   return { ok: true, status: 200, json: async () => ({}), blob: async () => blob };
 }
 
+function installEvaluationHistoryApi(
+  historyHandler: (requestNumber: number) => ReturnType<typeof response> | Promise<ReturnType<typeof response>>,
+) {
+  const historyCalls: Array<{ url: string; init?: RequestInit }> = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/health")) return response({
+      status: "ok",
+      auth_required: true,
+      processing_ready: true,
+      dependencies: { database: "available", broker: "not_required", worker: "not_required" }
+    });
+    if (url.endsWith("/api/llm/status")) return response({
+      provider: "gemini",
+      status: "configured",
+      auth_required: true
+    });
+    if (url.endsWith("/api/documents")) return response([]);
+    if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+    if (url.endsWith("/api/evaluation/metrics")) return response({});
+    if (url.endsWith("/api/evaluation/golden")) {
+      return response([{ id: "saved-example", question: "Test question" }]);
+    }
+    if (url.endsWith("/api/evaluation/history")) {
+      historyCalls.push({ url, init });
+      return historyHandler(historyCalls.length);
+    }
+    if (
+      (url.endsWith("/api/evaluation/run") || url.endsWith("/api/evaluation/run-golden"))
+      && init?.method === "POST"
+    ) {
+      return response({ metrics: { precision: 0.75, recall: 0.5, f1: 0.6 }, results: [] });
+    }
+    return response({});
+  }));
+  return historyCalls;
+}
+
 function stubObjectUrls() {
   const createObjectURL = vi.fn((_blob: Blob) => "blob:document-file");
   const revokeObjectURL = vi.fn((_url: string) => undefined);
@@ -40,6 +78,8 @@ function installDocumentApi(
     if (url.endsWith("/api/documents")) return response(documents);
     if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
     if (url.endsWith("/api/evaluation/metrics")) return response({});
+    if (url.endsWith("/api/evaluation/history")) return response([]);
+    if (url.endsWith("/api/evaluation/golden")) return response([]);
     if (url.endsWith("/api/documents/doc-pdf/file") || url.endsWith("/api/documents/doc-text/file")) {
       fileCalls.push({ url, init });
       return fileHandler(init);
@@ -134,6 +174,8 @@ describe("InsureGraph workspace", () => {
       }
       if (url.endsWith("/api/documents")) return response(workspaceDocuments());
       if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/evaluation/history")) return response([]);
+      if (url.endsWith("/api/evaluation/golden")) return response([]);
       if (url.endsWith("/api/graph")) return response(workspaceGraph());
       if (url.endsWith("/api/evaluation/run") && init?.method === "POST") return response({
         metrics: {
@@ -896,6 +938,114 @@ describe("InsureGraph workspace", () => {
     expect(displayedValue("Exact match")).toBe("N/A");
     expect(displayedValue("Retrieval Recall@K")).toBe("N/A");
     expect(displayedValue("Retrieval Precision@K")).toBe("0");
+  });
+
+  it("loads authenticated history records and displays only returned supported metrics", async () => {
+    const historyCalls = installEvaluationHistoryApi(() => response([
+      {
+        id: "history-latest",
+        metrics: {
+          precision: 0.8,
+          recall: 0.6,
+          f1: 0.685,
+          llm_judge_faithfulness: 0.9,
+          llm_judge_relevance: null
+        },
+        methodology: "exact_keyword_matching",
+        created_at: "2025-02-01T10:00:00Z"
+      },
+      {
+        id: "history-partial",
+        metrics: { retrieval_precision_at_k: 1 },
+        methodology: "retrieval_metrics",
+        created_at: "2025-01-31T10:00:00Z"
+      }
+    ]));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Evaluation" }));
+
+    expect(await screen.findByText("retrieval_metrics")).toBeTruthy();
+    const entries = Array.from(document.querySelectorAll(".evaluation-history-entry"));
+    expect(entries).toHaveLength(2);
+    expect(entries[0].textContent).toContain("exact_keyword_matching");
+    expect(entries[0].querySelector("time")?.getAttribute("datetime")).toBe("2025-02-01T10:00:00Z");
+    expect(entries[0].textContent).toContain("0.8");
+    expect(entries[0].textContent).toContain("0.9");
+    expect(entries[0].querySelectorAll(".evaluation-history-metric")).toHaveLength(4);
+    expect(entries[1].querySelectorAll(".evaluation-history-metric")).toHaveLength(0);
+    expect(entries[1].textContent).toContain("No precision, recall, F1");
+    expect(new Headers(historyCalls[0].init?.headers).get("Authorization"))
+      .toBe("Bearer test-session-token");
+  });
+
+  it("shows loading before the history request completes", async () => {
+    let resolveHistory: (value: ReturnType<typeof response>) => void = () => {};
+    const pendingHistory = new Promise<ReturnType<typeof response>>((resolve) => {
+      resolveHistory = resolve;
+    });
+    installEvaluationHistoryApi((requestNumber) =>
+      requestNumber === 1 ? pendingHistory : response([])
+    );
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Evaluation" }));
+    expect(await screen.findByRole("status")).toBeTruthy();
+
+    await act(async () => {
+      resolveHistory(response([]));
+      await pendingHistory;
+    });
+    expect(await screen.findByText("No evaluation runs yet.")).toBeTruthy();
+  });
+
+  it("shows empty and error states and allows retrying a failed history request", async () => {
+    const historyCalls = installEvaluationHistoryApi((requestNumber) =>
+      requestNumber === 1
+        ? response({ detail: "History endpoint unavailable." }, false, 503)
+        : response([])
+    );
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Evaluation" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("History endpoint unavailable.");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("No evaluation runs yet.")).toBeTruthy();
+    expect(historyCalls).toHaveLength(2);
+  });
+
+  it("refreshes history after both successful evaluation flows", async () => {
+    const historyCalls = installEvaluationHistoryApi((requestNumber) => {
+      if (requestNumber === 1) return response([]);
+      const currentRun = {
+        id: requestNumber === 2 ? "golden-run" : "saved-run",
+        metrics: { precision: 0.75 },
+        methodology: requestNumber === 2 ? "golden_run_method" : "saved_run_method",
+        created_at: "2025-02-01T10:00:00Z"
+      };
+      return response(requestNumber === 2 ? [currentRun] : [
+        currentRun,
+        {
+          id: "golden-run",
+          metrics: { precision: 0.75 },
+          methodology: "exact_keyword_matching",
+          created_at: "2025-02-01T09:00:00Z"
+        }
+      ]);
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Evaluation" }));
+    expect(await screen.findByText("No evaluation runs yet.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Run golden dataset" }));
+    expect(await screen.findByText("golden_run_method")).toBeTruthy();
+
+    const savedRunButton = await screen.findByRole("button", { name: "Run saved examples (1)" });
+    await waitFor(() => expect((savedRunButton as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(savedRunButton);
+    expect(await screen.findByText("saved_run_method")).toBeTruthy();
+    expect(historyCalls).toHaveLength(3);
   });
 
   it("returns an expired-token session to the public authentication screen", async () => {

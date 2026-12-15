@@ -65,6 +65,12 @@ type DocumentRecord = {
   status: string;
   error?: { error_message?: string } | null;
 };
+type EvaluationHistoryRun = {
+  id: string;
+  metrics: Record<string, unknown>;
+  methodology: string;
+  created_at: string;
+};
 type ChatConversation = {
   id: string;
   title: string;
@@ -157,6 +163,37 @@ function normalizeChatConversations(value: unknown): ChatConversation[] {
     };
   });
 }
+
+function normalizeEvaluationHistory(value: unknown): EvaluationHistoryRun[] {
+  if (!Array.isArray(value)) {
+    throw new Error("The evaluation history response was incomplete.");
+  }
+  return value.map((run) => {
+    if (
+      !isRecord(run)
+      || typeof run.id !== "string"
+      || !isRecord(run.metrics)
+      || typeof run.methodology !== "string"
+      || typeof run.created_at !== "string"
+    ) {
+      throw new Error("The evaluation history response was incomplete.");
+    }
+    return {
+      id: run.id,
+      metrics: run.metrics,
+      methodology: run.methodology,
+      created_at: run.created_at
+    };
+  });
+}
+
+const EVALUATION_HISTORY_METRICS = [
+  { key: "precision", label: "Precision" },
+  { key: "recall", label: "Recall" },
+  { key: "f1", label: "F1" },
+  { key: "llm_judge_faithfulness", label: "Faithfulness (LLM judge)" },
+  { key: "llm_judge_relevance", label: "Relevance (LLM judge)" }
+] as const;
 
 function formatRelevanceScore(score: unknown): string {
   return typeof score === "number" && Number.isFinite(score) ? score.toFixed(2) : "N/A";
@@ -274,6 +311,7 @@ export default function App() {
   );
   const conversationListRequest = useRef<{ epoch: number; promise: Promise<ChatConversation[]> } | null>(null);
   const conversationMessagesRequest = useRef<{ key: string; promise: Promise<ChatConversationMessage[]> } | null>(null);
+  const evaluationHistorySequence = useRef(0);
   const conversationListSequence = useRef(0);
   const conversationMessagesSequence = useRef(0);
   const conversationListLoadedEpoch = useRef<number | null>(null);
@@ -318,6 +356,9 @@ export default function App() {
   const [evalData, setEvalData] = useState<any>(null);
   const [workflowData, setWorkflowData] = useState<any>(null);
   const [evaluationMetrics, setEvaluationMetrics] = useState<any>(null);
+  const [evaluationHistory, setEvaluationHistory] = useState<EvaluationHistoryRun[]>([]);
+  const [evaluationHistoryLoading, setEvaluationHistoryLoading] = useState(false);
+  const [evaluationHistoryError, setEvaluationHistoryError] = useState("");
   const [goldenExamples, setGoldenExamples] = useState<any[]>([]);
   const [providerStatus, setProviderStatus] = useState<any>(null);
   const [authEmail, setAuthEmail] = useState("");
@@ -437,6 +478,10 @@ export default function App() {
     setDocuments([]);
     setGraph({ nodes: [], edges: [] });
     setEvaluationMetrics(null);
+    evaluationHistorySequence.current += 1;
+    setEvaluationHistory([]);
+    setEvaluationHistoryLoading(false);
+    setEvaluationHistoryError("");
     setConversations([]);
     setConversationMessages([]);
     selectConversation(null);
@@ -533,6 +578,58 @@ export default function App() {
     dashboardRequest.current = { epoch, promise: trackedRequest };
     return trackedRequest;
   }
+
+  async function loadEvaluationHistory(): Promise<void> {
+    const requestId = ++evaluationHistorySequence.current;
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (
+      !token
+      || !isSessionCurrent(epoch, token)
+      || verifiedSessionEpoch.current !== epoch
+    ) {
+      return;
+    }
+
+    setEvaluationHistoryLoading(true);
+    setEvaluationHistoryError("");
+    try {
+      const history = normalizeEvaluationHistory(await api("/evaluation/history"));
+      if (
+        requestId !== evaluationHistorySequence.current
+        || !isSessionCurrent(epoch, token)
+        || verifiedSessionEpoch.current !== epoch
+      ) {
+        return;
+      }
+      setEvaluationHistory(history);
+    } catch (error) {
+      if (
+        requestId === evaluationHistorySequence.current
+        && isSessionCurrent(epoch, token)
+        && verifiedSessionEpoch.current === epoch
+      ) {
+        setEvaluationHistoryError(
+          error instanceof Error ? error.message : "Could not load evaluation history."
+        );
+      }
+    } finally {
+      if (
+        requestId === evaluationHistorySequence.current
+        && isSessionCurrent(epoch, token)
+      ) {
+        setEvaluationHistoryLoading(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (tab !== "Evaluation" || !authenticated) return;
+    void loadEvaluationHistory();
+    return () => {
+      evaluationHistorySequence.current += 1;
+    };
+  }, [tab, authenticated]);
 
   async function checkBackendHealth(): Promise<void> {
     const sequence = ++healthCheckSequence.current;
@@ -1108,7 +1205,7 @@ export default function App() {
       const datasetVersion = Array.isArray(parsed)
         ? "unversioned"
         : `${parsed.dataset_id || "golden"}@${parsed.version || "unversioned"}`;
-      setEvalData(await api("/evaluation/run", {
+      const result = await api("/evaluation/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1116,7 +1213,9 @@ export default function App() {
           dataset_version: datasetVersion,
           ...(Array.isArray(parsed.chunks) && parsed.chunks.length > 0 ? { chunks: parsed.chunks } : {})
         })
-      }));
+      });
+      setEvalData(result);
+      void loadEvaluationHistory();
     } catch (error) {
       showNotice(error instanceof SyntaxError ? "Golden dataset JSON is invalid." : error instanceof Error ? error.message : "Evaluation failed.");
     } finally {
@@ -1150,6 +1249,7 @@ export default function App() {
       const result = await api("/evaluation/run-golden", { method: "POST" });
       setEvalData(result);
       setEvaluationMetrics(result.metrics);
+      void loadEvaluationHistory();
     } catch (error) {
       showNotice(error instanceof Error ? error.message : "Evaluation failed.");
     } finally {
@@ -1709,6 +1809,79 @@ export default function App() {
                 </>}
               </article>
             )}
+            <section className="evaluation-history" aria-labelledby="evaluation-history-title">
+              <div className="evaluation-history-header">
+                <div>
+                  <h3 id="evaluation-history-title"><History size={17} aria-hidden="true" />Evaluation History</h3>
+                  <p>Recent evaluation runs for your account.</p>
+                </div>
+                <button
+                  className="secondary-button"
+                  type="button"
+                  onClick={() => void loadEvaluationHistory()}
+                  disabled={evaluationHistoryLoading}
+                >
+                  {evaluationHistoryLoading ? "Refreshing…" : "Refresh history"}
+                </button>
+              </div>
+              {evaluationHistoryLoading && (
+                <p className="evaluation-history-status" role="status">Loading evaluation history…</p>
+              )}
+              {evaluationHistoryError && (
+                <div className="evaluation-history-error" role="alert">
+                  <p>{evaluationHistoryError}</p>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => void loadEvaluationHistory()}
+                    disabled={evaluationHistoryLoading}
+                  >
+                    Try again
+                  </button>
+                </div>
+              )}
+              {!evaluationHistoryLoading && !evaluationHistoryError && evaluationHistory.length === 0 && (
+                <p className="evaluation-history-empty">No evaluation runs yet.</p>
+              )}
+              {evaluationHistory.length > 0 && (
+                <div className="evaluation-history-list">
+                  {evaluationHistory.map((run) => {
+                    const parsedDate = new Date(run.created_at);
+                    const dateLabel = Number.isNaN(parsedDate.getTime())
+                      ? run.created_at
+                      : parsedDate.toLocaleString();
+                    const metrics = EVALUATION_HISTORY_METRICS.flatMap(({ key, label }) => {
+                      const value = run.metrics[key];
+                      return typeof value === "number" && Number.isFinite(value)
+                        ? [{ key, label, value: value.toLocaleString(undefined, { maximumFractionDigits: 4 }) }]
+                        : [];
+                    });
+                    return (
+                      <article className="evaluation-history-entry" key={run.id}>
+                        <div className="evaluation-history-run-header">
+                          <time dateTime={run.created_at}>{dateLabel}</time>
+                          <span>{run.methodology}</span>
+                        </div>
+                        {metrics.length > 0 ? (
+                          <dl className="evaluation-history-metrics">
+                            {metrics.map((metric) => (
+                              <div className="evaluation-history-metric" key={metric.key}>
+                                <dt>{metric.label}</dt>
+                                <dd>{metric.value}</dd>
+                              </div>
+                            ))}
+                          </dl>
+                        ) : (
+                          <p className="evaluation-history-no-metrics">
+                            No precision, recall, F1, faithfulness, or relevance metrics were returned.
+                          </p>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           </div>
         )}
 
