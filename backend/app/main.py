@@ -301,8 +301,13 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "X-Evaluation-Provider-Opt-In"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "Accept",
+        "X-Evaluation-Provider-Opt-In",
+    ],
 )
 
 
@@ -1090,6 +1095,7 @@ def list_chat_conversations(
     conversations = db.scalars(statement).all()
     ids = [conversation.id for conversation in conversations]
     counts = {}
+    previews = {}
     if ids:
         counts = dict(db.execute(
             select(ChatMessage.conversation_id, func.count(ChatMessage.id))
@@ -1100,6 +1106,24 @@ def list_chat_conversations(
             )
             .group_by(ChatMessage.conversation_id)
         ).all())
+        ranked_messages = select(
+            ChatMessage.conversation_id.label("conversation_id"),
+            ChatMessage.question.label("question"),
+            func.row_number().over(
+                partition_by=ChatMessage.conversation_id,
+                order_by=(ChatMessage.created_at.desc(), ChatMessage.id.desc()),
+            ).label("message_rank"),
+        ).join(
+            ChatConversation,
+            ChatConversation.id == ChatMessage.conversation_id,
+        ).where(
+            ChatConversation.id.in_(ids),
+            ChatMessage.owner_id == ChatConversation.owner_id,
+        ).subquery()
+        previews = dict(db.execute(
+            select(ranked_messages.c.conversation_id, ranked_messages.c.question)
+            .where(ranked_messages.c.message_rank == 1)
+        ).all())
     return [
         {
             "id": conversation.id,
@@ -1107,6 +1131,7 @@ def list_chat_conversations(
             "created_at": conversation.created_at,
             "updated_at": conversation.updated_at,
             "message_count": counts.get(conversation.id, 0),
+            "preview": (previews.get(conversation.id) or "")[:240],
         }
         for conversation in conversations
     ]

@@ -5,7 +5,7 @@ import {
   Activity, AlertCircle, ArrowRight, BrainCircuit, CheckCircle2, ChevronRight,
   Database, Download, FileText, FolderKanban, Network, RefreshCw, Search,
   Settings, ShieldCheck, Trash2, UploadCloud, Workflow, MessageSquare, History,
-  LogOut, Menu, X
+  LogOut, Menu, X, RotateCcw, ZoomIn, ZoomOut
 } from "lucide-react";
 
 const API = (import.meta.env.VITE_API_URL || "http://localhost:8000") + "/api";
@@ -121,6 +121,29 @@ type GraphEdge = {
   end_char?: number;
 };
 type GraphData = { nodes: GraphNode[]; edges: GraphEdge[]; message?: string };
+type GraphViewport = { x: number; y: number; scale: number };
+type GraphPanStart = { clientX: number; clientY: number; viewport: GraphViewport };
+const GRAPH_CANVAS_WIDTH = 1000;
+const GRAPH_CANVAS_HEIGHT = 560;
+const GRAPH_MAX_VISIBLE_NODES = 40;
+function graphEdgeDirection(
+  edge: GraphEdge,
+  nodesById: Map<string, GraphNode>,
+): { source: string; target: string } | null {
+  if (edge.relation === "MENTIONS") {
+    const sourceIsDocument = nodesById.get(edge.source)?.type?.toUpperCase() === "DOCUMENT";
+    const targetIsDocument = nodesById.get(edge.target)?.type?.toUpperCase() === "DOCUMENT";
+    if (sourceIsDocument) return { source: edge.source, target: edge.target };
+    if (targetIsDocument) return { source: edge.target, target: edge.source };
+  }
+  if (edge.asserted_source && edge.asserted_target) {
+    return { source: edge.asserted_source, target: edge.asserted_target };
+  }
+  if (edge.relation && edge.relation !== "CO_OCCURS") {
+    return { source: edge.source, target: edge.target };
+  }
+  return null;
+}
 type DocumentRecord = {
   id: string;
   filename: string;
@@ -192,6 +215,7 @@ type ChatConversation = {
   created_at: string;
   updated_at: string;
   message_count: number;
+  preview?: string;
 };
 type ChatConversationMessage = {
   id: string;
@@ -209,6 +233,36 @@ type ChatConversationMessage = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isGraphData(value: unknown): value is GraphData {
+  if (
+    !isRecord(value)
+    || !Array.isArray(value.nodes)
+    || !Array.isArray(value.edges)
+    || (value.message !== undefined && typeof value.message !== "string")
+  ) return false;
+  const optionalString = (record: Record<string, unknown>, key: string) =>
+    record[key] === undefined || typeof record[key] === "string";
+  return value.nodes.every((node) =>
+    isRecord(node)
+    && typeof node.id === "string"
+    && optionalString(node, "label")
+    && optionalString(node, "type")
+  ) && value.edges.every((edge) =>
+    isRecord(edge)
+    && typeof edge.source === "string"
+    && typeof edge.target === "string"
+    && optionalString(edge, "asserted_source")
+    && optionalString(edge, "asserted_target")
+    && optionalString(edge, "relation")
+    && optionalString(edge, "provenance")
+    && (edge.document_id === undefined || edge.document_id === null || typeof edge.document_id === "string")
+    && optionalString(edge, "evidence_text")
+    && (edge.inferred === undefined || typeof edge.inferred === "boolean")
+    && (edge.start_char === undefined || typeof edge.start_char === "number")
+    && (edge.end_char === undefined || typeof edge.end_char === "number")
+  );
 }
 
 function normalizeChatSources(value: unknown): NonNullable<ChatConversationMessage["sources"]> {
@@ -274,7 +328,8 @@ function normalizeChatConversations(value: unknown): ChatConversation[] {
       title: conversation.title,
       created_at: conversation.created_at,
       updated_at: conversation.updated_at,
-      message_count: conversation.message_count
+      message_count: conversation.message_count,
+      preview: typeof conversation.preview === "string" ? conversation.preview : ""
     };
   });
 }
@@ -439,6 +494,7 @@ export default function App() {
   );
   const conversationListRequest = useRef<{ epoch: number; promise: Promise<ChatConversation[]> } | null>(null);
   const conversationMessagesRequest = useRef<{ key: string; promise: Promise<ChatConversationMessage[]> } | null>(null);
+  const conversationMutationInFlight = useRef(false);
   const evaluationHistorySequence = useRef(0);
   const conversationListSequence = useRef(0);
   const conversationMessagesSequence = useRef(0);
@@ -449,6 +505,9 @@ export default function App() {
   const [authMessageType, setAuthMessageType] = useState<"info" | "success" | "error">("info");
   const [authBusy, setAuthBusy] = useState(false);
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [documentSearch, setDocumentSearch] = useState("");
+  const [documentStatusFilter, setDocumentStatusFilter] = useState("all");
+  const [retryingDocumentId, setRetryingDocumentId] = useState<string | null>(null);
   const [previewDocument, setPreviewDocument] = useState<DocumentRecord | null>(null);
   const [documentPreviewUrl, setDocumentPreviewUrl] = useState<string | null>(null);
   const [documentPreviewLoading, setDocumentPreviewLoading] = useState(false);
@@ -456,6 +515,7 @@ export default function App() {
   const [documentPreviewError, setDocumentPreviewError] = useState("");
   const [documentFileLoading, setDocumentFileLoading] = useState<string | null>(null);
   const documentFileRequest = useRef(0);
+  const documentRetryInFlight = useRef(false);
   const [graph, setGraph] = useState<GraphData>({ nodes: [], edges: [] });
   const [graphQueryLoading, setGraphQueryLoading] = useState(false);
   const [graphQueryError, setGraphQueryError] = useState("");
@@ -481,8 +541,16 @@ export default function App() {
   const [newConversationBusy, setNewConversationBusy] = useState(false);
   const [renamingConversationId, setRenamingConversationId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [conversationMutationId, setConversationMutationId] = useState<string | null>(null);
+  const [chatHistorySearch, setChatHistorySearch] = useState("");
   const [entity, setEntity] = useState("");
   const [graphResult, setGraphResult] = useState<GraphData | null>(null);
+  const [graphFilter, setGraphFilter] = useState("");
+  const [graphTypeFilter, setGraphTypeFilter] = useState("all");
+  const [selectedGraphNodeId, setSelectedGraphNodeId] = useState<string | null>(null);
+  const [selectedGraphEdge, setSelectedGraphEdge] = useState<{ edge: GraphEdge; index: number } | null>(null);
+  const [graphViewport, setGraphViewport] = useState<GraphViewport>({ x: 0, y: 0, scale: 1 });
+  const graphPanStart = useRef<GraphPanStart | null>(null);
   const [evalData, setEvalData] = useState<any>(null);
   const [workflowData, setWorkflowData] = useState<any>(null);
   const [evaluationMetrics, setEvaluationMetrics] = useState<any>(null);
@@ -509,6 +577,7 @@ export default function App() {
     useState<GoldenDatasetVersionDetail | null>(null);
   const [editingGoldenExampleId, setEditingGoldenExampleId] = useState("");
   const [providerStatus, setProviderStatus] = useState<any>(null);
+  const [providerValidationBusy, setProviderValidationBusy] = useState(false);
   const [settingsEmail, setSettingsEmail] = useState("");
   const [settingsPreferences, setSettingsPreferences] = useState<UserPreferences>({
     default_answer_mode: "auto",
@@ -603,6 +672,66 @@ export default function App() {
     }
   }
 
+  async function retryDocument(item: DocumentRecord) {
+    if (documentRetryInFlight.current) return;
+    const epoch = sessionEpoch.current;
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!token || verifiedSessionEpoch.current !== epoch) return;
+    documentRetryInFlight.current = true;
+    setRetryingDocumentId(item.id);
+    try {
+      const retried = await api(`/documents/${encodeURIComponent(item.id)}/retry`, { method: "POST" });
+      if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+      if (!isRecord(retried) || typeof retried.status !== "string") {
+        throw new Error("The retry response was incomplete. Refresh the document list and check its status.");
+      }
+      setDocuments((current) => current.map((document) =>
+        document.id === item.id ? { ...document, ...retried } : document
+      ));
+      try {
+        const [latestDocuments, latestGraph] = await Promise.all([
+          api("/documents"),
+          api("/graph"),
+        ]);
+        if (!Array.isArray(latestDocuments) || !isGraphData(latestGraph)) {
+          throw new Error("The refreshed document or graph response was incomplete.");
+        }
+        if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+        setDocuments(latestDocuments);
+        setGraph(latestGraph);
+      } catch (error) {
+        if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
+        showNotice(
+          `Retry returned ${retried.status} for ${item.filename}, but the latest document and graph state could not be refreshed: ${error instanceof Error ? error.message : "unknown error"}`,
+          "error",
+        );
+        return;
+      }
+      if (retried.status === "FAILED") {
+        const retryError = isRecord(retried.error) && typeof retried.error.error_message === "string"
+          ? retried.error.error_message
+          : `Retry failed for ${item.filename}.`;
+        showNotice(
+          retryError,
+          "error",
+        );
+      } else if (retried.status === "QUEUED" || retried.status === "PROCESSING") {
+        showNotice(`Retry queued for ${item.filename}.`, "success");
+      } else if (retried.status === "COMPLETED") {
+        showNotice(`${item.filename} was processed successfully.`, "success");
+      } else {
+        showNotice(`Retry returned status ${retried.status} for ${item.filename}.`, "info");
+      }
+    } catch (error) {
+      if (isSessionCurrent(epoch, token) && verifiedSessionEpoch.current === epoch) {
+        showNotice(error instanceof Error ? error.message : `Could not retry ${item.filename}.`, "error");
+      }
+    } finally {
+      documentRetryInFlight.current = false;
+      setRetryingDocumentId(null);
+    }
+  }
+
   function navigateToSection(section: WorkspaceSection) {
     const path = SECTION_PATHS[section];
     if (window.location.pathname !== path) {
@@ -631,7 +760,16 @@ export default function App() {
     closeDocumentPreview();
     setDocumentFileLoading(null);
     setDocuments([]);
+    setDocumentSearch("");
+    setDocumentStatusFilter("all");
+    setRetryingDocumentId(null);
     setGraph({ nodes: [], edges: [] });
+    setGraphResult(null);
+    setGraphFilter("");
+    setGraphTypeFilter("all");
+    setSelectedGraphNodeId(null);
+    setSelectedGraphEdge(null);
+    setGraphViewport({ x: 0, y: 0, scale: 1 });
     setEvaluationMetrics(null);
     setDashboardActivity([]);
     setDashboardActivityLoading(false);
@@ -647,7 +785,6 @@ export default function App() {
     setConversationMessagesLoading(false);
     conversationListLoadedEpoch.current = null;
     setChatError("");
-    setGraphResult(null);
     setEvalData(null);
     setWorkflowData(null);
     setGoldenExamples([]);
@@ -875,6 +1012,24 @@ export default function App() {
       } catch (error) {
         showNotice(error instanceof Error ? error.message : "Could not save settings.");
       }
+  }
+
+  async function validateProviderCredentials(): Promise<void> {
+    setProviderValidationBusy(true);
+    try {
+      const status = await api("/llm/validate", { method: "POST" });
+      setProviderStatus(status);
+      showNotice(
+        status?.status === "configured"
+          ? "Provider credentials validated."
+          : "Provider credentials could not be validated.",
+        status?.status === "configured" ? "success" : "error",
+      );
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not validate provider credentials.");
+    } finally {
+      setProviderValidationBusy(false);
+    }
   }
 
   async function loadWorkflowHistory(): Promise<void> {
@@ -1426,10 +1581,12 @@ export default function App() {
     }
   }
 
-  async function removeDocument(id) {
+  async function removeDocument(document: DocumentRecord) {
+    if (!window.confirm(`Delete "${document.filename}" and its indexed data? This cannot be undone.`)) return;
     try {
-      await api("/documents/" + id, { method: "DELETE" });
+      await api(`/documents/${encodeURIComponent(document.id)}`, { method: "DELETE" });
       await refreshWorkspaceData();
+      showNotice(`${document.filename} deleted.`, "success");
     } catch (error) {
       showNotice(error instanceof Error ? error.message : "Delete failed.");
     }
@@ -1474,10 +1631,12 @@ export default function App() {
     event.preventDefault();
     const conversationId = renamingConversationId;
     const title = renameDraft.trim();
-    if (!conversationId || !title) return;
+    if (!conversationId || !title || conversationMutationInFlight.current) return;
     const epoch = sessionEpoch.current;
     const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
     if (!token || verifiedSessionEpoch.current !== epoch) return;
+    conversationMutationInFlight.current = true;
+    setConversationMutationId(conversationId);
     try {
       const updated = await api(`/chat/conversations/${encodeURIComponent(conversationId)}`, {
         method: "PATCH",
@@ -1490,18 +1649,26 @@ export default function App() {
       ));
       setRenamingConversationId(null);
       setRenameDraft("");
+      setChatError("");
+      showNotice("Conversation renamed.", "success");
     } catch (error) {
       if (isSessionCurrent(epoch, token)) {
         setChatError(error instanceof Error ? error.message : "Could not rename this conversation.");
       }
+    } finally {
+      conversationMutationInFlight.current = false;
+      setConversationMutationId(null);
     }
   }
 
   async function deleteConversation(conversation: ChatConversation) {
     if (!window.confirm(`Delete "${conversation.title}" and all of its messages? This cannot be undone.`)) return;
+    if (conversationMutationInFlight.current) return;
     const epoch = sessionEpoch.current;
     const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
     if (!token || verifiedSessionEpoch.current !== epoch) return;
+    conversationMutationInFlight.current = true;
+    setConversationMutationId(conversation.id);
     try {
       await api(`/chat/conversations/${encodeURIComponent(conversation.id)}`, { method: "DELETE" });
       if (!isSessionCurrent(epoch, token) || verifiedSessionEpoch.current !== epoch) return;
@@ -1510,10 +1677,15 @@ export default function App() {
       if (selectedConversationIdRef.current === conversation.id) {
         selectConversation(remaining[0]?.id || null);
       }
+      setChatError("");
+      showNotice("Conversation deleted.", "success");
     } catch (error) {
       if (isSessionCurrent(epoch, token)) {
         setChatError(error instanceof Error ? error.message : "Could not delete this conversation.");
       }
+    } finally {
+      conversationMutationInFlight.current = false;
+      setConversationMutationId(null);
     }
   }
 
@@ -1580,7 +1752,8 @@ export default function App() {
             updated_at: typeof data.conversation_updated_at === "string"
               ? data.conversation_updated_at
               : createdAt,
-            message_count: item.message_count + 1
+            message_count: item.message_count + 1,
+            preview: userQuestion
           }
           : item
       ));
@@ -1650,6 +1823,8 @@ export default function App() {
       return;
     }
     setGraphQueryError("");
+    setSelectedGraphNodeId(null);
+    setSelectedGraphEdge(null);
     setGraphQueryLoading(true);
     try {
       setGraphResult(await api("/graph/query", {
@@ -1662,6 +1837,70 @@ export default function App() {
     } finally {
       setGraphQueryLoading(false);
     }
+  }
+
+  function zoomGraph(factor: number) {
+    setGraphViewport((viewport) => {
+      const scale = Math.max(0.65, Math.min(2.5, viewport.scale * factor));
+      const centerX = viewport.x + GRAPH_CANVAS_WIDTH / viewport.scale / 2;
+      const centerY = viewport.y + GRAPH_CANVAS_HEIGHT / viewport.scale / 2;
+      return {
+        x: centerX - GRAPH_CANVAS_WIDTH / scale / 2,
+        y: centerY - GRAPH_CANVAS_HEIGHT / scale / 2,
+        scale,
+      };
+    });
+  }
+
+  function resetGraphViewport() {
+    setGraphViewport({ x: 0, y: 0, scale: 1 });
+  }
+
+  function handleGraphWheel(event: React.WheelEvent<SVGSVGElement>) {
+    event.preventDefault();
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
+    const cursorX = (event.clientX - bounds.left) / bounds.width;
+    const cursorY = (event.clientY - bounds.top) / bounds.height;
+    setGraphViewport((viewport) => {
+      const scale = Math.max(0.65, Math.min(2.5, viewport.scale * factor));
+      const worldX = viewport.x + cursorX * GRAPH_CANVAS_WIDTH / viewport.scale;
+      const worldY = viewport.y + cursorY * GRAPH_CANVAS_HEIGHT / viewport.scale;
+      return {
+        x: worldX - cursorX * GRAPH_CANVAS_WIDTH / scale,
+        y: worldY - cursorY * GRAPH_CANVAS_HEIGHT / scale,
+        scale,
+      };
+    });
+  }
+
+  function handleGraphPointerDown(event: React.PointerEvent<SVGSVGElement>) {
+    if (
+      event.target !== event.currentTarget
+      && !(event.target instanceof SVGElement && event.target.classList.contains("graph-canvas-background"))
+    ) return;
+    graphPanStart.current = {
+      clientX: event.clientX,
+      clientY: event.clientY,
+      viewport: graphViewport,
+    };
+  }
+
+  function handleGraphPointerMove(event: React.PointerEvent<SVGSVGElement>) {
+    const pan = graphPanStart.current;
+    if (!pan) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    setGraphViewport({
+      ...pan.viewport,
+      x: pan.viewport.x - (event.clientX - pan.clientX) * GRAPH_CANVAS_WIDTH / pan.viewport.scale / bounds.width,
+      y: pan.viewport.y - (event.clientY - pan.clientY) * GRAPH_CANVAS_HEIGHT / pan.viewport.scale / bounds.height,
+    });
+  }
+
+  function stopGraphPan() {
+    graphPanStart.current = null;
   }
 
   async function runEvaluation() {
@@ -1687,7 +1926,9 @@ export default function App() {
         })
       });
       setEvalData(result);
+      setEvaluationMetrics(result.metrics);
       void loadEvaluationHistory();
+      showNotice("Golden dataset evaluation completed.", "success");
     } catch (error) {
       showNotice(error instanceof SyntaxError ? "Golden dataset JSON is invalid." : error instanceof Error ? error.message : "Evaluation failed.");
     } finally {
@@ -1760,6 +2001,7 @@ export default function App() {
 
   async function deleteGoldenDataset() {
     if (!selectedGoldenDatasetId) return;
+    if (!window.confirm("Delete this golden dataset and all of its versions and examples? This cannot be undone.")) return;
     try {
       await api(`/evaluation/datasets/${selectedGoldenDatasetId}`, { method: "DELETE" });
       setSelectedGoldenDatasetId("");
@@ -1838,6 +2080,7 @@ export default function App() {
 
   async function deleteGoldenDatasetVersion() {
     if (!selectedGoldenDatasetId || !selectedGoldenDatasetVersion) return;
+    if (!window.confirm(`Delete draft version ${selectedGoldenDatasetVersion}? Published versions cannot be deleted.`)) return;
     try {
       await api(
         `/evaluation/datasets/${selectedGoldenDatasetId}/versions/${encodeURIComponent(
@@ -1893,6 +2136,7 @@ export default function App() {
 
   async function deleteGoldenDatasetExample(exampleId: string) {
     if (!selectedGoldenDatasetId || !selectedGoldenDatasetVersion) return;
+    if (!window.confirm("Delete this golden example?")) return;
     try {
       await api(
         `/evaluation/datasets/${selectedGoldenDatasetId}/versions/${encodeURIComponent(
@@ -1950,6 +2194,7 @@ export default function App() {
       setEvalData(result);
       setEvaluationMetrics(result.metrics);
       void loadEvaluationHistory();
+      showNotice("Saved golden examples evaluation completed.", "success");
     } catch (error) {
       showNotice(error instanceof Error ? error.message : "Evaluation failed.");
     } finally {
@@ -1959,6 +2204,7 @@ export default function App() {
   }
 
   async function deleteGoldenExample(id: string) {
+    if (!window.confirm("Delete this legacy golden example?")) return;
     try {
       await api(`/evaluation/golden/${id}`, { method: "DELETE" });
       setGoldenExamples((items) => items.filter((item) => item.id !== id));
@@ -2024,6 +2270,7 @@ export default function App() {
         body: JSON.stringify({ question, top_k: 5 })
       }));
       await loadWorkflowHistory();
+      showNotice("Workflow completed.", "success");
     } catch (error) {
       showNotice(error instanceof Error ? error.message : "Workflow failed.");
     } finally {
@@ -2059,6 +2306,57 @@ export default function App() {
     labels[node.id] = node.label || node.id;
     return labels;
   }, {} as Record<string, string>);
+  const graphNodeTypes = [...new Set(displayedGraph.nodes.map((node) => node.type || "Entity"))].sort();
+  const normalizedGraphFilter = graphFilter.trim().toLocaleLowerCase();
+  const graphFilterMatches = displayedGraph.nodes.filter((node) => {
+    const typeMatches = graphTypeFilter === "all" || (node.type || "Entity") === graphTypeFilter;
+    const textMatches = !normalizedGraphFilter
+      || `${node.label || node.id} ${node.id} ${node.type || ""}`.toLocaleLowerCase().includes(normalizedGraphFilter);
+    return typeMatches && textMatches;
+  });
+  const graphFilterMatchIds = new Set(graphFilterMatches.map((node) => node.id));
+  const graphContextNodeIds = new Set(graphFilterMatchIds);
+  if (normalizedGraphFilter || graphTypeFilter !== "all") {
+    for (const edge of displayedGraph.edges) {
+      if (graphFilterMatchIds.has(edge.source) || graphFilterMatchIds.has(edge.target)) {
+        graphContextNodeIds.add(edge.source);
+        graphContextNodeIds.add(edge.target);
+      }
+    }
+  }
+  const graphCanvasNodeCandidates = [
+    ...graphFilterMatches,
+    ...displayedGraph.nodes.filter((node) =>
+      graphContextNodeIds.has(node.id) && !graphFilterMatches.some((match) => match.id === node.id)
+    ),
+  ];
+  const graphCanvasNodes = graphCanvasNodeCandidates
+    .slice(0, GRAPH_MAX_VISIBLE_NODES);
+  const graphCanvasNodeIds = new Set(graphCanvasNodes.map((node) => node.id));
+  const graphCanvasRows = Math.ceil(graphCanvasNodes.length / 5);
+  const graphCanvasPositions = new Map(graphCanvasNodes.map((node, index) => {
+    const row = Math.floor(index / 5);
+    const column = index % 5;
+    const rowSize = Math.min(5, graphCanvasNodes.length - row * 5);
+    return [node.id, {
+      x: GRAPH_CANVAS_WIDTH * (column + 1) / (rowSize + 1),
+      y: graphCanvasRows <= 1
+        ? GRAPH_CANVAS_HEIGHT / 2
+        : 45 + row * (GRAPH_CANVAS_HEIGHT - 90) / (graphCanvasRows - 1),
+    }];
+  }));
+  const graphCanvasEdges = displayedGraph.edges
+    .map((edge, index) => ({ edge, index }))
+    .filter(({ edge }) => graphCanvasNodeIds.has(edge.source) && graphCanvasNodeIds.has(edge.target))
+    .slice(0, 250);
+  const selectedGraphNode = displayedGraph.nodes.find((node) => node.id === selectedGraphNodeId);
+  const selectedGraphNodeEdges = selectedGraphNode
+    ? displayedGraph.edges.filter((edge) => edge.source === selectedGraphNode.id || edge.target === selectedGraphNode.id)
+    : [];
+  const activeSelectedGraphEdge = selectedGraphEdge
+    && displayedGraph.edges[selectedGraphEdge.index] === selectedGraphEdge.edge
+    ? selectedGraphEdge.edge
+    : null;
   const indexedChunkCount = documents.reduce(
     (total, document) => total + (Number(document.chunks) || 0),
     0
@@ -2072,6 +2370,23 @@ export default function App() {
   const failedDocumentCount = documents.filter(
     (document) => document.status === "FAILED"
   ).length;
+  const graphEntityCount = graph.nodes.filter((node) => node.type?.toUpperCase() !== "DOCUMENT").length;
+  const graphRelationshipCount = graph.edges.filter((edge) => edge.relation !== "MENTIONS").length;
+  const latestKeywordF1 = typeof evaluationMetrics?.keyword_f1 === "number"
+    ? evaluationMetrics.keyword_f1
+    : "—";
+  const recentEvaluationActivityCount = dashboardActivity.filter((item) => item.type === "evaluation").length;
+  const searchedConversations = conversations.filter((conversation) => {
+    const search = chatHistorySearch.trim().toLocaleLowerCase();
+    return !search || `${conversation.title} ${conversation.preview || ""}`.toLocaleLowerCase().includes(search);
+  });
+  const documentStatuses = [...new Set(documents.map((document) => document.status))].sort();
+  const filteredDocuments = documents.filter((document) => {
+    const search = documentSearch.trim().toLocaleLowerCase();
+    const textMatches = !search
+      || `${document.filename} ${document.error?.error_message || ""}`.toLocaleLowerCase().includes(search);
+    return textMatches && (documentStatusFilter === "all" || document.status === documentStatusFilter);
+  });
   const activeEvaluationMetrics = evalData?.metrics || evaluationMetrics;
 
   const nav: Array<[WorkspaceSection, React.ComponentType<any>]> = [
@@ -2182,9 +2497,52 @@ export default function App() {
               <Metric icon={Activity} label="Pending documents" value={pendingDocumentCount} tone="blue" />
               <Metric icon={AlertCircle} label="Failed documents" value={failedDocumentCount} tone="coral" />
               <Metric icon={Database} label="Indexed chunks" value={indexedChunkCount} tone="blue" />
-              <Metric icon={Network} label="Graph nodes" value={graph.nodes.length} tone="mint" />
+              <Metric icon={Network} label="Graph entities" value={graphEntityCount} tone="mint" />
+              <Metric icon={Network} label="Graph relationships" value={graphRelationshipCount} tone="lavender" />
               <Metric icon={Activity} label="Evaluation examples" value={evaluationMetrics?.examples ?? "—"} tone="coral" />
+              <Metric icon={History} label="Evaluations in recent activity" value={dashboardActivityError ? "—" : recentEvaluationActivityCount} tone="blue" />
+              <Metric icon={BrainCircuit} label="Latest lexical F1" value={latestKeywordF1} tone="mint" />
             </div>
+            <section className="pipeline-section" aria-label="Document intelligence pipeline">
+              <SectionTitle title="Document intelligence pipeline" subtitle="Live counts from your workspace; an empty stage means no records are available yet" />
+              <div className="pipeline-track">
+                {[
+                  {
+                    name: "Documents",
+                    detail: `${processedDocumentCount} processed · ${pendingDocumentCount} pending · ${failedDocumentCount} failed`,
+                    status: documents.length ? "Records loaded" : "No documents",
+                    active: documents.length > 0,
+                  },
+                  {
+                    name: "Chunk index",
+                    detail: `${indexedChunkCount} indexed chunks`,
+                    status: indexedChunkCount ? "Indexed" : "Awaiting processed documents",
+                    active: indexedChunkCount > 0,
+                  },
+                  {
+                    name: "Knowledge graph",
+                    detail: `${graphEntityCount} entities · ${graphRelationshipCount} relationships`,
+                    status: graphEntityCount ? "Graph available" : "Awaiting extracted entities",
+                    active: graphEntityCount > 0,
+                  },
+                  {
+                    name: "Evaluation",
+                    detail: dashboardActivityError
+                      ? "Evaluation activity unavailable"
+                      : `${recentEvaluationActivityCount} evaluation record(s) in recent activity · latest lexical F1 ${latestKeywordF1}`,
+                    status: dashboardActivityError
+                      ? "Unavailable"
+                      : recentEvaluationActivityCount ? "Runs recorded" : "No recent runs",
+                    active: recentEvaluationActivityCount > 0,
+                  },
+                ].map((stage, index) =>
+                  <article className={`pipeline-stage${stage.active ? " active" : ""}`} key={stage.name}>
+                    <span className="pipeline-step">0{index + 1}</span>
+                    <div><h3>{stage.name}</h3><p>{stage.detail}</p><small>{stage.status}</small></div>
+                  </article>
+                )}
+              </div>
+            </section>
             <section className="dashboard-activity">
               <SectionTitle title="Recent activity" subtitle="Latest owner-scoped application records" />
               {dashboardActivityLoading && <p role="status">Loading recent activity…</p>}
@@ -2218,7 +2576,7 @@ export default function App() {
                 </div>
               )}
             </section>
-            <SectionTitle title="Platform pipeline" subtitle="Live components in the end-to-end workflow" />
+            <SectionTitle title="Platform capabilities" subtitle="Implemented components available in this workspace" />
             <div className="capability-grid">
               {[
                 ["01", "Document ingestion", "Validated parsing, OCR, metadata and individual processing states.", UploadCloud],
@@ -2251,36 +2609,194 @@ export default function App() {
             </div>
             <div className="panel">
               <SectionTitle title="Document library" subtitle="Processing status and indexed metadata" />
-              {documents.length === 0 ? <Empty icon={FileText} text="No documents indexed yet." /> :
-                <div className="document-list">{documents.map((document) =>
-                  <div className="document-row" key={document.id}>
-                    <button
-                      className="document-open-button"
-                      type="button"
-                      disabled={documentFileLoading === document.id}
-                      aria-busy={documentFileLoading === document.id}
-                      aria-label={`${document.filename.toLowerCase().endsWith(".pdf") ? "Preview" : "Download"} ${document.filename}`}
-                      onClick={() => void openDocument(document)}
-                    >
-                      <div className="document-icon"><FileText size={19} /></div>
-                      <div className="document-copy">
-                        <strong>{document.filename}</strong>
-                        <span>{documentFileLoading === document.id
-                          ? "Loading original file…"
-                          : `${document.characters?.toLocaleString() || 0} characters · ${document.chunks || 0} chunks · ${document.entities || 0} entities`}
-                        </span>
-                        {document.status === "FAILED" && document.error?.error_message && <small className="document-status-detail">{document.error.error_message}</small>}
-                      </div>
-                      <span className={`status-badge ${String(document.status).toLowerCase()}`}>{String(document.status).toLowerCase() === "queued" ? "QUEUED" : document.status}</span>
-                    </button>
-                    <button className="icon-button" type="button" title="Delete document" aria-label={`Delete ${document.filename}`} onClick={() => removeDocument(document.id)}><Trash2 size={16} /></button>
+              {documents.length === 0 ? <Empty icon={FileText} text="No documents indexed yet." /> : (
+                <>
+                  <div className="document-filters">
+                    <label>
+                      Search documents
+                      <input
+                        type="search"
+                        aria-label="Search documents"
+                        placeholder="Search filenames and processing errors"
+                        value={documentSearch}
+                        onChange={(event) => setDocumentSearch(event.target.value)}
+                      />
+                    </label>
+                    <label>
+                      Processing status
+                      <select
+                        aria-label="Filter documents by status"
+                        value={documentStatusFilter}
+                        onChange={(event) => setDocumentStatusFilter(event.target.value)}
+                      >
+                        <option value="all">All statuses</option>
+                        {documentStatuses.map((status) => <option value={status} key={status}>{status}</option>)}
+                      </select>
+                    </label>
                   </div>
-                )}</div>}
+                  {filteredDocuments.length === 0
+                    ? <p className="document-filter-empty" role="status">No documents match these filters.</p>
+                    : <div className="document-list">{filteredDocuments.map((document) =>
+                      <div className="document-row" key={document.id}>
+                        <button
+                          className="document-open-button"
+                          type="button"
+                          disabled={documentFileLoading === document.id}
+                          aria-busy={documentFileLoading === document.id}
+                          aria-label={`${document.filename.toLowerCase().endsWith(".pdf") ? "Preview" : "Download"} ${document.filename}`}
+                          onClick={() => void openDocument(document)}
+                        >
+                          <div className="document-icon"><FileText size={19} /></div>
+                          <div className="document-copy">
+                            <strong>{document.filename}</strong>
+                            <span>{documentFileLoading === document.id
+                              ? "Loading original file…"
+                              : `${document.characters?.toLocaleString() || 0} characters · ${document.chunks || 0} chunks · ${document.entities || 0} entities`}
+                            </span>
+                            {document.status === "FAILED" && document.error?.error_message && <small className="document-status-detail">{document.error.error_message}</small>}
+                          </div>
+                          <span className={`status-badge ${String(document.status).toLowerCase()}`}>{String(document.status).toLowerCase() === "queued" ? "QUEUED" : document.status}</span>
+                        </button>
+                        {document.status === "FAILED" && (
+                          <button
+                            className="secondary-button document-retry-button"
+                            type="button"
+                            disabled={retryingDocumentId !== null}
+                            aria-busy={retryingDocumentId === document.id}
+                            onClick={() => void retryDocument(document)}
+                          >
+                            {retryingDocumentId === document.id ? "Retrying…" : "Retry"}
+                          </button>
+                        )}
+                        <button className="icon-button" type="button" title="Delete document" aria-label={`Delete ${document.filename}`} onClick={() => void removeDocument(document)}><Trash2 size={16} /></button>
+                      </div>
+                    )}</div>}
+                </>
+              )}
             </div>
           </>
         )}
 
-        {(tab === "AI Assistant" || tab === "Chat History") && (
+        {tab === "Chat History" && (
+          <section className="panel chat-history-workspace">
+            <SectionTitle title="Conversation history" subtitle="Search and reopen your saved conversations" />
+            <div className="chat-history-toolbar">
+              <label>
+                Search conversations
+                <input
+                  type="search"
+                  aria-label="Search conversations"
+                  placeholder="Search titles and questions"
+                  value={chatHistorySearch}
+                  onChange={(event) => setChatHistorySearch(event.target.value)}
+                />
+              </label>
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={conversationListLoading}
+                onClick={() => void loadConversationList()}
+              >
+                {conversationListLoading ? "Refreshing…" : "Refresh history"}
+              </button>
+              <button
+                className="primary-button"
+                type="button"
+                disabled={newConversationBusy}
+                onClick={() => void createNewConversation()}
+              >
+                <MessageSquare size={16} /> {newConversationBusy ? "Starting…" : "New conversation"}
+              </button>
+            </div>
+            {chatError && (
+              <div className="chat-error" role="alert">
+                <AlertCircle size={16} /><span>{chatError}</span>
+                <button type="button" onClick={() => void loadConversationList()}>Retry</button>
+              </div>
+            )}
+            {conversationListLoading && conversations.length === 0 && <p role="status">Loading conversation history…</p>}
+            {!conversationListLoading && searchedConversations.length === 0 && (
+              <div className="empty-state">
+                <History size={22} />
+                <p>{conversations.length ? "No conversations match your search." : "No conversations yet. Start a new conversation to begin."}</p>
+              </div>
+            )}
+            {searchedConversations.length > 0 && (
+              <div className="chat-history-list">
+                {searchedConversations.map((conversation) =>
+                  <article className="chat-history-item" key={conversation.id}>
+                    {renamingConversationId === conversation.id ? (
+                      <form className="conversation-rename-form" onSubmit={(event) => void renameConversation(event)}>
+                        <input
+                          aria-label="Conversation title"
+                          value={renameDraft}
+                          maxLength={200}
+                          autoFocus
+                          onChange={(event) => setRenameDraft(event.target.value)}
+                          onKeyDown={(event) => { if (event.key === "Escape") setRenamingConversationId(null); }}
+                          disabled={conversationMutationId === conversation.id}
+                        />
+                        <button className="secondary-button" type="submit" disabled={!renameDraft.trim() || conversationMutationId === conversation.id}>
+                          {conversationMutationId === conversation.id ? "Saving…" : "Save title"}
+                        </button>
+                        <button className="secondary-button" type="button" onClick={() => setRenamingConversationId(null)} disabled={conversationMutationId === conversation.id}>Cancel</button>
+                      </form>
+                    ) : (
+                      <>
+                        <div className="chat-history-copy">
+                          <h3>{conversation.title}</h3>
+                          <p>{conversation.preview || "No question preview is available for this conversation."}</p>
+                          <small>
+                            <time dateTime={conversation.updated_at}>{new Date(conversation.updated_at).toLocaleString()}</time>
+                            {" · "}{conversation.message_count} question{conversation.message_count === 1 ? "" : "s"}
+                          </small>
+                        </div>
+                        <div className="chat-history-actions">
+                          <button
+                            className="primary-button"
+                            type="button"
+                            onClick={() => {
+                              selectConversation(conversation.id);
+                              navigateToSection("AI Assistant");
+                            }}
+                          >
+                            Open conversation
+                          </button>
+                          <button
+                            className="secondary-button"
+                            type="button"
+                            aria-label={`Rename ${conversation.title}`}
+                            disabled={conversationMutationId !== null}
+                            onClick={() => {
+                              setRenamingConversationId(conversation.id);
+                              setRenameDraft(conversation.title);
+                            }}
+                          >
+                            Rename
+                          </button>
+                          <button
+                            className="secondary-button"
+                            type="button"
+                            aria-label={`Delete ${conversation.title}`}
+                            aria-busy={conversationMutationId === conversation.id}
+                            disabled={conversationMutationId !== null}
+                            onClick={() => void deleteConversation(conversation)}
+                          >
+                            {conversationMutationId === conversation.id
+                              ? "Deleting…"
+                              : <><Trash2 size={15} /> Delete</>}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </article>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {tab === "AI Assistant" && (
           <AssistantErrorBoundary>
           <div className="conversation-shell">
             <aside className="conversation-sidebar">
@@ -2433,6 +2949,206 @@ export default function App() {
               </section>
             )}
             {graphResult?.message && graphEdges.length > 0 && <p className="notice" role="status">{graphResult.message}</p>}
+            {displayedGraph.nodes.length > 0 && (
+              <section className="graph-visualization" aria-label="Interactive knowledge graph">
+                <div className="graph-toolbar">
+                  <label>
+                    Filter graph
+                    <input
+                      type="search"
+                      aria-label="Filter graph nodes"
+                      value={graphFilter}
+                      onChange={(event) => {
+                        setGraphFilter(event.target.value);
+                        setSelectedGraphNodeId(null);
+                        setSelectedGraphEdge(null);
+                      }}
+                      placeholder="Filter by entity, document, or ID"
+                    />
+                  </label>
+                  <label>
+                    Entity type
+                    <select
+                      aria-label="Filter graph by entity type"
+                      value={graphTypeFilter}
+                      onChange={(event) => {
+                        setGraphTypeFilter(event.target.value);
+                        setSelectedGraphNodeId(null);
+                        setSelectedGraphEdge(null);
+                      }}
+                    >
+                      <option value="all">All types</option>
+                      {graphNodeTypes.map((type) => <option value={type} key={type}>{type}</option>)}
+                    </select>
+                  </label>
+                  <div className="graph-zoom-controls" role="group" aria-label="Graph zoom controls">
+                    <button className="secondary-button" type="button" onClick={() => zoomGraph(1.2)} aria-label="Zoom in"><ZoomIn size={16} /></button>
+                    <button className="secondary-button" type="button" onClick={() => zoomGraph(1 / 1.2)} aria-label="Zoom out"><ZoomOut size={16} /></button>
+                    <button className="secondary-button" type="button" onClick={resetGraphViewport} aria-label="Reset graph view"><RotateCcw size={15} /></button>
+                  </div>
+                </div>
+                <p className="graph-canvas-help">Select a node or relationship for evidence. Drag the background to pan; use the mouse wheel or controls to zoom.</p>
+                {graphCanvasNodes.length === 0 ? (
+                  <p className="graph-filter-empty" role="status">No graph nodes match these filters.</p>
+                ) : (
+                  <div className="graph-canvas-wrap">
+                    <svg
+                      className="graph-canvas"
+                      viewBox={`${graphViewport.x} ${graphViewport.y} ${GRAPH_CANVAS_WIDTH / graphViewport.scale} ${GRAPH_CANVAS_HEIGHT / graphViewport.scale}`}
+                      role="group"
+                      aria-label="Interactive graph visualization"
+                      onWheel={handleGraphWheel}
+                      onPointerDown={handleGraphPointerDown}
+                      onPointerMove={handleGraphPointerMove}
+                      onPointerUp={stopGraphPan}
+                      onPointerCancel={stopGraphPan}
+                      onPointerLeave={stopGraphPan}
+                    >
+                      <defs>
+                        <marker id="graph-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                          <path d="M 0 0 L 10 5 L 0 10 z" className="graph-arrowhead" />
+                        </marker>
+                      </defs>
+                      <rect className="graph-canvas-background" x="0" y="0" width={GRAPH_CANVAS_WIDTH} height={GRAPH_CANVAS_HEIGHT} />
+                      {graphCanvasEdges.map(({ edge, index }) => {
+                        const direction = graphEdgeDirection(edge, graphNodesById);
+                        const sourceId = direction?.source || edge.source;
+                        const targetId = direction?.target || edge.target;
+                        const source = graphCanvasPositions.get(sourceId);
+                        const target = graphCanvasPositions.get(targetId);
+                        if (!source || !target) return null;
+                        const relation = edge.relation || "RELATED";
+                        const selected = selectedGraphEdge?.index === index;
+                        const label = `${graphNodeLabels[sourceId] || sourceId} ${relation} ${graphNodeLabels[targetId] || targetId}`;
+                        const midpointX = (source.x + target.x) / 2;
+                        const midpointY = (source.y + target.y) / 2;
+                        return (
+                          <g
+                            className={`graph-edge-visual${selected ? " selected" : ""}${edge.provenance === "inferred" || edge.inferred ? " inferred" : ""}`}
+                            key={`${edge.source}-${edge.target}-${relation}-${edge.document_id || ""}-${index}`}
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`Inspect relationship: ${label}`}
+                            aria-pressed={selected}
+                            onClick={() => {
+                              setSelectedGraphNodeId(null);
+                              setSelectedGraphEdge({ edge, index });
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                setSelectedGraphNodeId(null);
+                                setSelectedGraphEdge({ edge, index });
+                              }
+                            }}
+                          >
+                            <title>{label}{edge.evidence_text ? ` · ${edge.evidence_text}` : ""}</title>
+                            <path
+                              className="graph-edge-hit"
+                              d={`M ${source.x} ${source.y} Q ${midpointX} ${midpointY} ${target.x} ${target.y}`}
+                            />
+                            <path
+                              d={`M ${source.x} ${source.y} Q ${midpointX} ${midpointY} ${target.x} ${target.y}`}
+                              markerEnd={direction ? "url(#graph-arrow)" : undefined}
+                            />
+                            <text x={midpointX} y={midpointY - 7}>{relation}</text>
+                          </g>
+                        );
+                      })}
+                      {graphCanvasNodes.map((node) => {
+                        const point = graphCanvasPositions.get(node.id);
+                        if (!point) return null;
+                        const label = node.label || node.id;
+                        const shortLabel = label.length > 22 ? `${label.slice(0, 21)}…` : label;
+                        const typeClass = (node.type || "entity").toLocaleLowerCase().replace(/[^a-z0-9_-]/g, "");
+                        const selected = selectedGraphNodeId === node.id;
+                        return (
+                          <g
+                            className={`graph-node-visual graph-node-${typeClass}${selected ? " selected" : ""}`}
+                            key={node.id}
+                            transform={`translate(${point.x} ${point.y})`}
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`Inspect ${node.type || "entity"} ${label}`}
+                            aria-pressed={selected}
+                            onClick={() => {
+                              setSelectedGraphNodeId(node.id);
+                              setSelectedGraphEdge(null);
+                            }}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                setSelectedGraphNodeId(node.id);
+                                setSelectedGraphEdge(null);
+                              }
+                            }}
+                          >
+                            <title>{label} · {node.type || "Entity"}</title>
+                            <rect x="-76" y="-25" width="152" height="50" rx="12" />
+                            <text className="graph-node-label" y="-2">{shortLabel}</text>
+                            <text className="graph-node-type" y="14">{node.type || "Entity"}</text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+                )}
+                {displayedGraph.nodes.length > GRAPH_MAX_VISIBLE_NODES && (
+                  <p className="graph-canvas-help">Showing {graphCanvasNodes.length} of {displayedGraph.nodes.length} nodes to keep the graph responsive. Filter to inspect a smaller set.</p>
+                )}
+                {selectedGraphNode && (
+                  <aside className="graph-detail-panel" aria-live="polite">
+                    <div className="graph-detail-heading">
+                      <div><span>ENTITY · {selectedGraphNode.type || "Entity"}</span><h3>{selectedGraphNode.label || selectedGraphNode.id}</h3></div>
+                      <button className="secondary-button" type="button" disabled={graphQueryLoading} onClick={() => void queryGraph(selectedGraphNode.label || selectedGraphNode.id)}>Explore from node</button>
+                    </div>
+                    <p className="graph-detail-id">{selectedGraphNode.id} · {selectedGraphNodeEdges.length} connected relationship(s)</p>
+                    {selectedGraphNodeEdges.length > 0 ? (
+                      <div className="graph-evidence-list">
+                        {selectedGraphNodeEdges.slice(0, 6).map((edge, index) => {
+                          const relatedId = edge.source === selectedGraphNode.id ? edge.target : edge.source;
+                          const docId = edge.document_id || "";
+                          const docNode = displayedGraph.nodes.find((node) => node.id === `document:${docId}`);
+                          return (
+                            <article key={`${edge.relation}-${relatedId}-${docId}-${index}`}>
+                              <strong>{edge.relation || "RELATED"} · {graphNodeLabels[relatedId] || relatedId}</strong>
+                              <small>Source: {docNode?.label || docId || "not recorded"} · {edge.provenance || (edge.inferred ? "inferred" : "extracted")}</small>
+                              {edge.evidence_text && <blockquote>{edge.evidence_text}</blockquote>}
+                            </article>
+                          );
+                        })}
+                      </div>
+                    ) : <p>No relationship provenance is available for this entity.</p>}
+                  </aside>
+                )}
+                {activeSelectedGraphEdge && (
+                  <aside className="graph-detail-panel" aria-live="polite">
+                    {(() => {
+                      const direction = graphEdgeDirection(activeSelectedGraphEdge, graphNodesById);
+                      const sourceId = direction?.source || activeSelectedGraphEdge.source;
+                      const targetId = direction?.target || activeSelectedGraphEdge.target;
+                      const documentId = activeSelectedGraphEdge.document_id;
+                      const documentNode = documentId
+                        ? displayedGraph.nodes.find((node) => node.id === `document:${documentId}`)
+                        : undefined;
+                      return <>
+                        <div className="graph-detail-heading">
+                          <div><span>RELATIONSHIP · {activeSelectedGraphEdge.provenance || (activeSelectedGraphEdge.inferred ? "inferred" : "extracted")}</span><h3>{activeSelectedGraphEdge.relation || "RELATED"}</h3></div>
+                          <button className="secondary-button" type="button" onClick={() => setSelectedGraphEdge(null)}>Close details</button>
+                        </div>
+                        <p className="graph-detail-endpoints">{graphNodeLabels[sourceId] || sourceId} {direction ? "→" : "—"} {graphNodeLabels[targetId] || targetId}</p>
+                        <p className="graph-detail-id">Source document: {documentNode?.label || documentId || "not recorded"}</p>
+                        {activeSelectedGraphEdge.evidence_text
+                          ? <blockquote>{activeSelectedGraphEdge.evidence_text}</blockquote>
+                          : <p>No source evidence text is recorded for this relationship.</p>}
+                        {Number.isInteger(activeSelectedGraphEdge.start_char) && Number.isInteger(activeSelectedGraphEdge.end_char) &&
+                          <small>Evidence characters {activeSelectedGraphEdge.start_char}–{activeSelectedGraphEdge.end_char}</small>}
+                      </>;
+                    })()}
+                  </aside>
+                )}
+              </section>
+            )}
             {graphMentions.length > 0 &&
               <section className="graph-evidence">
                 <h3>Document Mentions</h3>
@@ -2754,7 +3470,21 @@ export default function App() {
               <button className="secondary-button" onClick={() => navigateToSection("Evaluation")}>Open evaluation</button>
             </div>
             {goldenDatasetVersionDetail && <div className="saved-examples">
-              <h3>Version {goldenDatasetVersionDetail.version} examples ({goldenDatasetVersionDetail.examples.length})</h3>
+              <h3>Version {goldenDatasetVersionDetail.version} · {goldenDatasetVersionDetail.status} · {goldenDatasetVersionDetail.corpus_mode}</h3>
+              {goldenDatasetVersionDetail.chunks.length > 0 && (
+                <div className="dataset-chunks">
+                  <h4>Corpus chunks ({goldenDatasetVersionDetail.chunks.length})</h4>
+                  {goldenDatasetVersionDetail.chunks.slice(0, 20).map((chunk) =>
+                    <article key={chunk.id}>
+                      <strong>{chunk.filename} · chunk {chunk.chunk_index}</strong>
+                      <p>{chunk.text.length > 180 ? `${chunk.text.slice(0, 180)}…` : chunk.text}</p>
+                    </article>
+                  )}
+                  {goldenDatasetVersionDetail.chunks.length > 20 &&
+                    <small>Showing 20 of {goldenDatasetVersionDetail.chunks.length} corpus chunks.</small>}
+                </div>
+              )}
+              <h3>Examples ({goldenDatasetVersionDetail.examples.length})</h3>
               {goldenDatasetVersionDetail.examples.map((example) =>
                 <div key={example.id}>
                   <span>{example.question}<small>Position: {example.position ?? 0}</small></span>
@@ -2793,13 +3523,23 @@ export default function App() {
             <textarea value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Enter a workflow question…" />
             <button className="primary-button" disabled={busy || question.trim().length < 2} onClick={runWorkflow}>{busy ? "Running…" : "Run workflow"}</button>
             {workflowData && <div className="workflow-result">
-              <div className="trace">{workflowData.trace?.map((step) => <span key={step.stage}><CheckCircle2 size={15} />{step.stage} · {step.status}</span>)}</div>
+              <div className="trace">{workflowData.trace?.map((step) =>
+                <span className={String(step.status).toLowerCase() === "failed" ? "failed" : "completed"} key={step.stage}>
+                  {String(step.status).toLowerCase() === "failed" ? <AlertCircle size={15} /> : <CheckCircle2 size={15} />}
+                  {step.stage} · {step.status}
+                </span>
+              )}</div>
               <h3>Answer</h3><p>{workflowData.answer}</p>
               <h3>Advisory judge</h3><p>{workflowData.judge?.reason || "No judge result."}</p>
             </div>}
-            {workflowHistory.length > 0 && <div className="workflow-history">
-              <h3>Recent workflow runs</h3>
-              {workflowHistory.map((run) =>
+            <div className="workflow-history">
+              <div className="workflow-history-header">
+                <h3>Recent workflow runs</h3>
+                <button className="secondary-button" type="button" onClick={() => void loadWorkflowHistory()}>Refresh history</button>
+              </div>
+              {workflowHistory.length === 0
+                ? <p className="workflow-history-empty">No workflow runs yet.</p>
+                : workflowHistory.map((run) =>
                 <article key={run.id}>
                   <strong>{run.status}</strong>
                   <p>{run.question}</p>
@@ -2807,7 +3547,7 @@ export default function App() {
                   {run.error && <p>{run.error}</p>}
                 </article>
               )}
-            </div>}
+            </div>
           </div>
         )}
 
@@ -2874,7 +3614,7 @@ export default function App() {
               </button>
             </div>
             <div className="settings-grid">
-              <article><strong>{providerName} · {providerStatus?.status || "checking"}</strong><p>{providerConfiguration} The API never returns key contents.</p><button className="secondary-button" onClick={() => api("/llm/validate", { method: "POST" }).then(setProviderStatus).catch((error) => showNotice(error.message))}>Validate credentials</button></article>
+              <article><strong>{providerName} · {providerStatus?.status || "checking"}</strong><p>{providerConfiguration} The API never returns key contents.</p><button className="secondary-button" disabled={providerValidationBusy} onClick={() => void validateProviderCredentials()}>{providerValidationBusy ? "Validating…" : "Validate credentials"}</button></article>
               <article><strong>Vector backend</strong><p>Set CHROMA_PERSIST_DIR for persistent vector storage. TF-IDF fallback remains available.</p></article>
               <article><strong>Neo4j</strong><p>Set NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD to persist the graph. NetworkX remains the local graph.</p></article>
             </div>

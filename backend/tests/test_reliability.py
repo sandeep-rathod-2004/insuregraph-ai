@@ -876,9 +876,28 @@ def test_chat_uses_provider_without_credential_validation_and_persists_owned_con
     assert [message["role"] for message in messages.json()] == ["user", "assistant"]
     assert messages.json()[1]["content"] == generated.json()["answer"]
     assert messages.json()[1]["answer_type"] == "document_grounded"
+    with session_factory() as db:
+        stored_conversation = db.get(ChatConversation, conversation_id)
+        stored_message = db.scalar(
+            select(ChatMessage).where(ChatMessage.conversation_id == conversation_id)
+        )
+        assert stored_conversation is not None
+        assert stored_message is not None
+        db.add(ChatMessage(
+            id="newer-owned-message",
+            owner_id=stored_conversation.owner_id,
+            conversation_id=conversation_id,
+            question="Latest owned conversation question",
+            answer="Latest owned conversation answer",
+            generation_mode="legacy",
+            sources=[],
+            created_at=stored_message.created_at + timedelta(seconds=1),
+        ))
+        db.commit()
     conversation = client.get("/api/chat/conversations", headers=owner_headers).json()[0]
     assert conversation["title"] == "What is the current state of claim CLM-501?"
-    assert conversation["message_count"] == 1
+    assert conversation["message_count"] == 2
+    assert conversation["preview"] == "Latest owned conversation question"
     assert client.get("/api/chat/conversations", headers=other_headers).json() == []
     assert client.get(
         f"/api/chat/conversations/{conversation_id}/messages",

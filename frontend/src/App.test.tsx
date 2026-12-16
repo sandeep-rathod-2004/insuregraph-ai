@@ -204,6 +204,7 @@ describe("InsureGraph workspace", () => {
         return response({ results: [{ filename: "blocked.zip", status: "FAILED", error_message: "Unsupported format." }] });
       }
       if (url.endsWith("/api/documents")) return response(workspaceDocuments());
+      if (url.endsWith("/api/dashboard/activity")) return response([]);
       if (url.endsWith("/api/evaluation/metrics")) return response({});
       if (url.endsWith("/api/evaluation/history")) return response([]);
       if (url.endsWith("/api/evaluation/golden")) return response([]);
@@ -276,8 +277,12 @@ describe("InsureGraph workspace", () => {
     expect(screen.getByText("7")).toBeTruthy();
     expect(dashboardMetricValue("Documents")).toBe("3");
     expect(dashboardMetricValue("Indexed chunks")).toBe("12");
-    expect(dashboardMetricValue("Graph nodes")).toBe("7");
+    expect(dashboardMetricValue("Graph entities")).toBe("7");
+    expect(dashboardMetricValue("Graph relationships")).toBe("1");
     expect(dashboardMetricValue("Evaluation examples")).toBe("—");
+    expect(dashboardMetricValue("Evaluations in recent activity")).toBe("0");
+    expect(dashboardMetricValue("Latest lexical F1")).toBe("—");
+    expect(screen.getByRole("region", { name: "Document intelligence pipeline" })).toBeTruthy();
     const requestUrls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
     expect(requestUrls.filter((url) => url.endsWith("/api/health"))).toHaveLength(1);
     expect(requestUrls.filter((url) => url.endsWith("/api/llm/status"))).toHaveLength(1);
@@ -326,6 +331,36 @@ describe("InsureGraph workspace", () => {
     expect(screen.getByText("COMPLETED")).toBeTruthy();
   });
 
+  it("counts graph entities and relationships separately from document mentions", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({
+        nodes: [
+          { id: "document:doc-1", label: "policy.pdf", type: "DOCUMENT" },
+          { id: "POLICY:POL-1", label: "POL-1", type: "POLICY" },
+          { id: "INSURER:Example", label: "Example", type: "INSURER" }
+        ],
+        edges: [
+          { source: "document:doc-1", target: "POLICY:POL-1", relation: "MENTIONS" },
+          { source: "POLICY:POL-1", target: "INSURER:Example", relation: "ISSUED_BY" }
+        ]
+      });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/evaluation/history")) return response([]);
+      return response([]);
+    }));
+
+    render(<App />);
+    await waitFor(() => {
+      expect(dashboardMetricValue("Graph entities")).toBe("2");
+      expect(dashboardMetricValue("Graph relationships")).toBe("1");
+    });
+    expect(screen.getByText("2 entities · 1 relationships")).toBeTruthy();
+  });
+
   it("keeps loaded Overview counts when the delayed health response arrives afterward", async () => {
     let resolveHealth!: (value: ReturnType<typeof response>) => void;
     const pendingHealth = new Promise<ReturnType<typeof response>>((resolve) => {
@@ -348,7 +383,7 @@ describe("InsureGraph workspace", () => {
     await waitFor(() => {
       expect(dashboardMetricValue("Documents")).toBe("4");
       expect(dashboardMetricValue("Indexed chunks")).toBe("51");
-      expect(dashboardMetricValue("Graph nodes")).toBe("5");
+      expect(dashboardMetricValue("Graph entities")).toBe("5");
     });
 
     await act(async () => {
@@ -357,7 +392,7 @@ describe("InsureGraph workspace", () => {
 
     expect(dashboardMetricValue("Documents")).toBe("4");
     expect(dashboardMetricValue("Indexed chunks")).toBe("51");
-    expect(dashboardMetricValue("Graph nodes")).toBe("5");
+    expect(dashboardMetricValue("Graph entities")).toBe("5");
     expect(dashboardMetricValue("Evaluation examples")).toBe("2");
   });
 
@@ -387,7 +422,7 @@ describe("InsureGraph workspace", () => {
     expect(await screen.findByText("Backend connected")).toBeTruthy();
     expect(dashboardMetricValue("Documents")).toBe("0");
     expect(dashboardMetricValue("Indexed chunks")).toBe("0");
-    expect(dashboardMetricValue("Graph nodes")).toBe("0");
+    expect(dashboardMetricValue("Graph entities")).toBe("0");
 
     await act(async () => {
       resolveDocuments(response(overviewDocuments()));
@@ -397,9 +432,102 @@ describe("InsureGraph workspace", () => {
     await waitFor(() => {
       expect(dashboardMetricValue("Documents")).toBe("4");
       expect(dashboardMetricValue("Indexed chunks")).toBe("51");
-      expect(dashboardMetricValue("Graph nodes")).toBe("5");
+      expect(dashboardMetricValue("Graph entities")).toBe("5");
     });
     expect(dashboardMetricValue("Evaluation examples")).toBe("3");
+  });
+
+  it("filters documents and retries a failed retained source with refreshed status", async () => {
+    let documentListCalls = 0;
+    const retryCalls: string[] = [];
+    const failedDocument = {
+      id: "doc-failed",
+      filename: "broken-policy.pdf",
+      chunks: 0,
+      entities: 0,
+      status: "FAILED",
+      error: { error_message: "Parser failed." }
+    };
+    const queuedDocument = { ...failedDocument, status: "QUEUED", error: null };
+    const healthyDocument = {
+      id: "doc-ready",
+      filename: "healthy-policy.pdf",
+      chunks: 3,
+      entities: 2,
+      status: "COMPLETED"
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
+      if (url.endsWith("/api/documents") && init?.method !== "POST") {
+        documentListCalls += 1;
+        return response(documentListCalls === 1 ? [failedDocument, healthyDocument] : [queuedDocument, healthyDocument]);
+      }
+      if (url.endsWith("/api/documents/doc-failed/retry") && init?.method === "POST") {
+        retryCalls.push(url);
+        return response(queuedDocument);
+      }
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/evaluation/history")) return response([]);
+      if (url.endsWith("/api/dashboard/activity")) return response([]);
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Documents" }));
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search documents" }), {
+      target: { value: "broken" }
+    });
+    expect(screen.getByText("broken-policy.pdf")).toBeTruthy();
+    expect(screen.queryByText("healthy-policy.pdf")).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "Filter documents by status" }), {
+      target: { value: "FAILED" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Retry$/ }));
+
+    expect(await screen.findByText("Retry queued for broken-policy.pdf.")).toBeTruthy();
+    expect(retryCalls).toHaveLength(1);
+    expect(documentListCalls).toBe(2);
+    fireEvent.change(screen.getByRole("combobox", { name: "Filter documents by status" }), {
+      target: { value: "all" }
+    });
+    expect(document.querySelector(".status-badge.queued")?.textContent).toBe("QUEUED");
+  });
+
+  it("confirms document deletion and reports visible success", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let deleteCalls = 0;
+    let documentCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
+      if (/\/api\/documents\/[^/]+$/.test(url) && init?.method === "DELETE") {
+        deleteCalls += 1;
+        return response({ deleted: true });
+      }
+      if (url.endsWith("/api/documents")) {
+        documentCalls += 1;
+        return response(documentCalls === 1
+          ? [{ id: "doc-delete", filename: "delete-me.pdf", chunks: 2, entities: 1, status: "COMPLETED" }]
+          : []);
+      }
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/evaluation/history")) return response([]);
+      if (url.endsWith("/api/evaluation/golden")) return response([]);
+      if (url.endsWith("/api/dashboard/activity")) return response([]);
+      return response({});
+    }));
+    vi.stubGlobal("confirm", vi.fn(() => true));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Documents" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete delete-me.pdf" }));
+    expect(await screen.findByText("delete-me.pdf deleted.", {}, { timeout: 3000 })).toBeTruthy();
+    expect(deleteCalls).toBe(1);
   });
 
   it("keeps Overview counts stable when Refresh runs health and dashboard requests concurrently", async () => {
@@ -446,7 +574,7 @@ describe("InsureGraph workspace", () => {
     await waitFor(() => {
       expect(dashboardMetricValue("Documents")).toBe("4");
       expect(dashboardMetricValue("Indexed chunks")).toBe("51");
-      expect(dashboardMetricValue("Graph nodes")).toBe("5");
+      expect(dashboardMetricValue("Graph entities")).toBe("5");
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Refresh workspace" }));
@@ -457,7 +585,7 @@ describe("InsureGraph workspace", () => {
     });
     expect(dashboardMetricValue("Documents")).toBe("4");
     expect(dashboardMetricValue("Indexed chunks")).toBe("51");
-    expect(dashboardMetricValue("Graph nodes")).toBe("5");
+    expect(dashboardMetricValue("Graph entities")).toBe("5");
 
     await act(async () => {
       resolveRefreshDocuments(response(overviewDocuments().slice(0, 2)));
@@ -466,7 +594,7 @@ describe("InsureGraph workspace", () => {
     await waitFor(() => {
       expect(dashboardMetricValue("Documents")).toBe("2");
       expect(dashboardMetricValue("Indexed chunks")).toBe("25");
-      expect(dashboardMetricValue("Graph nodes")).toBe("3");
+      expect(dashboardMetricValue("Graph entities")).toBe("3");
     });
 
     await act(async () => {
@@ -474,7 +602,7 @@ describe("InsureGraph workspace", () => {
     });
     expect(dashboardMetricValue("Documents")).toBe("2");
     expect(dashboardMetricValue("Indexed chunks")).toBe("25");
-    expect(dashboardMetricValue("Graph nodes")).toBe("3");
+    expect(dashboardMetricValue("Graph entities")).toBe("3");
   });
 
   it("shows zero domain counts for empty documents and graph while keeping evaluation unrun", async () => {
@@ -496,7 +624,7 @@ describe("InsureGraph workspace", () => {
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
     expect(dashboardMetricValue("Documents")).toBe("0");
     expect(dashboardMetricValue("Indexed chunks")).toBe("0");
-    expect(dashboardMetricValue("Graph nodes")).toBe("0");
+    expect(dashboardMetricValue("Graph entities")).toBe("0");
     expect(dashboardMetricValue("Evaluation examples")).toBe("—");
 
     fireEvent.click(screen.getByRole("button", { name: "Documents" }));
@@ -608,6 +736,39 @@ describe("InsureGraph workspace", () => {
     expect(screen.getByText(/AI_PROVIDER=gemini, GEMINI_API_KEY and GEMINI_MODEL/)).toBeTruthy();
   });
 
+  it("shows provider credential validation feedback", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true, processing_ready: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
+      if (url.endsWith("/api/llm/validate") && init?.method === "POST") {
+        return response({ provider: "gemini", status: "configured", auth_required: true });
+      }
+      if (url.endsWith("/api/settings")) return response({
+        email: "test@example.test",
+        preferences: { default_answer_mode: "auto", default_top_k: 5, default_min_score: 0 },
+      });
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/evaluation/history")) return response([]);
+      if (url.endsWith("/api/evaluation/golden")) return response([]);
+      if (url.endsWith("/api/workflow/history")) return response([]);
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Validate credentials" }));
+    expect(await screen.findByText("Provider credentials validated.")).toBeTruthy();
+  });
+
+  it("shows a clear empty workflow history state", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Workflow" }));
+    expect(await screen.findByText("No workflow runs yet.")).toBeTruthy();
+  });
+
   it("loads and saves user settings and displays workflow history", async () => {
     let settingsPatch = 0;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -693,6 +854,46 @@ describe("InsureGraph workspace", () => {
     expect(await screen.findByText("Claim CLM-501 is linked to Policy POL-501.")).toBeTruthy();
     expect(screen.getByText("Source-extracted")).toBeTruthy();
     expect(screen.getByText(/Source document: claim-501/)).toBeTruthy();
+  });
+
+  it("renders an accessible, filterable graph with selectable node and relationship evidence", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Knowledge Graph" }));
+
+    const graph = await screen.findByRole("group", { name: "Interactive graph visualization" });
+    expect(screen.getByRole("button", { name: "Inspect CLAIM CLM-501" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Inspect relationship: CLM-501 LINKED_TO POL-501" })).toBeTruthy();
+    expect(graph.querySelector(".graph-edge-hit")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspect CLAIM CLM-501" }));
+    expect(screen.getByText("ENTITY · CLAIM")).toBeTruthy();
+    expect(screen.getByText(/1 connected relationship/)).toBeTruthy();
+    expect(screen.getAllByText("Claim CLM-501 is linked to Policy POL-501.").length).toBeGreaterThanOrEqual(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspect relationship: CLM-501 LINKED_TO POL-501" }));
+    expect(screen.getByText("CLM-501 → POL-501")).toBeTruthy();
+
+    const originalViewBox = graph.getAttribute("viewBox");
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(graph.getAttribute("viewBox")).not.toBe(originalViewBox);
+
+    vi.spyOn(graph, "getBoundingClientRect").mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 1000, bottom: 560,
+      width: 1000, height: 560, toJSON: () => ({})
+    } as DOMRect);
+    const graphBackground = graph.querySelector(".graph-canvas-background");
+    if (!graphBackground) throw new Error("Graph background was not rendered.");
+    const zoomedViewBox = graph.getAttribute("viewBox");
+    fireEvent.pointerDown(graphBackground, { clientX: 500, clientY: 280 });
+    fireEvent.pointerMove(graph, { clientX: 550, clientY: 310 });
+    expect(graph.getAttribute("viewBox")).not.toBe(zoomedViewBox);
+    fireEvent.pointerUp(graph);
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter graph nodes" }), {
+      target: { value: "POL-501" }
+    });
+    expect(screen.getByRole("button", { name: "Inspect POLICY POL-501" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Inspect CLAIM CLM-501" })).toBeTruthy();
   });
 
   it("shows the initial graph before any traversal has been run", async () => {
@@ -2436,6 +2637,58 @@ describe("InsureGraph workspace", () => {
     expect(screen.queryByRole("navigation")).toBeNull();
   });
 
+  it("keeps Chat History as a searchable library and opens selected conversations in the assistant", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return response({ status: "ok", auth_required: true });
+      if (url.endsWith("/api/llm/status")) return response({ provider: "gemini", status: "configured", auth_required: true });
+      if (url.endsWith("/api/documents")) return response([]);
+      if (url.endsWith("/api/graph")) return response({ nodes: [], edges: [] });
+      if (url.endsWith("/api/evaluation/metrics")) return response({});
+      if (url.endsWith("/api/evaluation/history")) return response([]);
+      if (url.endsWith("/api/chat/conversations")) return response([
+        {
+          id: "claim-chat",
+          title: "Claim status",
+          created_at: "2025-01-01T00:00:00Z",
+          updated_at: "2025-01-02T00:00:00Z",
+          message_count: 2,
+          preview: "What is the status of claim CLM-501?"
+        },
+        {
+          id: "policy-chat",
+          title: "Policy exclusions",
+          created_at: "2025-01-03T00:00:00Z",
+          updated_at: "2025-01-03T00:00:00Z",
+          message_count: 1,
+          preview: "Which exclusions apply?"
+        }
+      ]);
+      if (url.endsWith("/api/chat/conversations/claim-chat/messages")) return response([
+        { id: "claim-user", role: "user", content: "What is the status of claim CLM-501?" },
+        { id: "claim-assistant", role: "assistant", content: "The stored answer says the claim is active." }
+      ]);
+      if (url.endsWith("/api/dashboard/activity")) return response([]);
+      return response({});
+    }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Chat History" }));
+    expect(await screen.findByText("What is the status of claim CLM-501?")).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: "Message InsureGraph AI" })).toBeNull();
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search conversations" }), {
+      target: { value: "CLM-501" }
+    });
+    expect(screen.getByRole("heading", { name: "Claim status" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Policy exclusions" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open conversation" }));
+    expect(await screen.findByRole("heading", { name: "AI Assistant" })).toBeTruthy();
+    expect(await screen.findByText("The stored answer says the claim is active.")).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Message InsureGraph AI" })).toBeTruthy();
+  });
+
   it("loads persistent conversations, creates a new chat, and renders generated Markdown answers", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2613,7 +2866,7 @@ describe("InsureGraph workspace", () => {
     fireEvent.change(input, { target: { files: [new File(["policy"], "policy.pdf", { type: "application/pdf" })] } });
     fireEvent.click(screen.getByRole("button", { name: "Upload and index" }));
     expect(await screen.findByText("policy.pdf: uploaded and queued for processing.")).toBeTruthy();
-    expect(screen.getByText("QUEUED")).toBeTruthy();
+    expect(document.querySelector(".status-badge.queued")?.textContent).toBe("QUEUED");
     expect(screen.queryByText(/processing failed/i)).toBeNull();
   });
 

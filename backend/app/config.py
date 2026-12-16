@@ -337,7 +337,10 @@ CELERY_ENABLED = _boolean("CELERY_ENABLED", "false")
 ASYNC_PROCESSING_THRESHOLD_MB = _positive_int("ASYNC_PROCESSING_THRESHOLD_MB", 5)
 RATE_LIMIT_PER_MINUTE = _positive_int("RATE_LIMIT_PER_MINUTE", 120)
 CORS_ORIGINS = _cors_origins(os.getenv(
-    "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,"
+    "http://localhost:5174,http://127.0.0.1:5174,"
+    "http://localhost:5175,http://127.0.0.1:5175"
 ))
 USE_SENTENCE_TRANSFORMERS = _boolean("USE_SENTENCE_TRANSFORMERS", "false")
 CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "")

@@ -47,6 +47,13 @@ most 100 entries per request.
 
 Response includes `answer`, `answer_type`, `answer_label`, `generation_mode`, and ranked `sources` with source ID (`S1`), filename, chunk index, snippet, and score. General and insufficient-context responses have no document sources. `GET /api/chat/history` returns persisted history; conversation messages retain compatible generation modes and derive the answer type for older records.
 
+Conversation management is available through `GET` and `POST
+/api/chat/conversations`, `GET /api/chat/conversations/{id}/messages`, and
+`PATCH`/`DELETE /api/chat/conversations/{id}`. The owner-scoped conversation
+list includes a `message_count` and a `preview` containing the latest saved
+question (up to 240 characters). Message content and previews are returned only
+for conversations owned by the authenticated user.
+
 Gemini answers with invalid or missing citations receive at most one repair
 request using the same evidence and source IDs; the repaired answer is validated
 again. Factual paragraphs, individual nested or numbered list items, and table
